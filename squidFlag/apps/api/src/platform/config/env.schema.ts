@@ -57,7 +57,24 @@ const roleEnvSchema = z.discriminatedUnion('APP_ROLE', [
       message:
         'Evaluator must not have DATABASE_URL set; it reads only from Redis and R2',
       path: ['DATABASE_URL'],
-    }),
+    })
+    .refine(
+      (env) =>
+        env.R2_ENDPOINT &&
+        env.R2_BUCKET &&
+        env.R2_ACCESS_KEY_ID &&
+        env.R2_SECRET_ACCESS_KEY,
+      {
+        message:
+          'Evaluator requires R2_ENDPOINT, R2_BUCKET, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY',
+        path: [
+          'R2_ENDPOINT',
+          'R2_BUCKET',
+          'R2_ACCESS_KEY_ID',
+          'R2_SECRET_ACCESS_KEY',
+        ],
+      },
+    ),
 ]);
 function validateProductionConfig(env: z.infer<typeof roleEnvSchema>) {
   if (env.NODE_ENV !== 'production') return;

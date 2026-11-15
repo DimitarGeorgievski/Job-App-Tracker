@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const uuidSchema = z.string().uuid({ version: 'v7' });
+export const uuidSchema = z.uuid({ version: 'v7' });
 export const environmentKeySchema = z
   .string()
   .regex(/^[a-z0-9]+(-[a-z0-9]+)*$/)
@@ -87,6 +87,14 @@ export function parseSnapshot(json: string): Snapshot {
   return snapshotSchema.parse(parsed);
 }
 export const evaluationContextSchema = z.record(z.string(), z.unknown()).default({});
+export const evaluationRequestSchema = z
+  .object({
+    flagKey: flagKeySchema,
+    context: evaluationContextSchema,
+  })
+  .strict();
+
+export type EvaluationRequest = z.infer<typeof evaluationRequestSchema>;
 export type EvaluationContext = z.infer<typeof evaluationContextSchema>;
 export const evaluationResultSchema = z.object({
   value: z.boolean(),

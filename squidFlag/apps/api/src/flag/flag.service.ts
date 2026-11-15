@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../platform/database/prisma.service';
 import { R2Service } from '../platform/storage/r2/r2.service';
+import { RedisService } from '../platform/redis/redis.service';
 import {
   EnvironmentSnapshotPayloadDto,
   EnvironmentSnapshotPayload,
@@ -27,6 +28,7 @@ export class FlagService {
   constructor(
     private readonly prisma: PrismaService,
     @Inject(R2Service) private readonly r2: R2Service,
+    @Inject(RedisService) private readonly redisService: RedisService,
     private readonly logger: PinoLogger,
   ) {
     this.logger.setContext(FlagService.name);
@@ -1330,10 +1332,6 @@ export class FlagService {
         storageKey: true,
       },
     });
-
-    // Idempotency check: only return existing ACTIVE snapshot if its
-    // draftRevision matches the environment's current draftRevision.
-    // If the draftRevision has changed, allow publishing a new snapshot.
     if (
       existingActive &&
       existingActive.status === 'ACTIVE' &&
@@ -1351,7 +1349,6 @@ export class FlagService {
       };
     }
 
-    // Build the environment-level snapshot from all flag environments configs.
     const flagConfigs = await this.prisma.flagEnvironmentConfig.findMany({
       where: {
         organizationId: resolvedOrgId,
@@ -1371,7 +1368,6 @@ export class FlagService {
       },
     });
 
-    // Construct the snapshot payload matching the v1 contract.
     const snapshotFlags = flagConfigs.map((config) => {
       const flag = config.flag;
       const rules = config.rules.map((rule) => ({
@@ -1414,16 +1410,10 @@ export class FlagService {
       flags: snapshotFlags,
     };
 
-    // Serialize the snapshot to JSON.
     const body = Buffer.from(JSON.stringify(payload, null, 2));
 
-    // Compute SHA-256 checksum.
     const checksum = createHash('sha256').update(body).digest('hex');
 
-    // Allocate the next snapshot version safely using the maximum version
-    // currently in the PublishedSnapshot table for this environment.
-    // This does NOT derive version from draftRevision; versions are globally
-    // unique per environment via the @@unique([environmentId, version]) index.
     const maxVersionRow = await this.prisma.publishedSnapshot.findFirst({
       where: {
         environmentId: env.id,
@@ -1433,12 +1423,8 @@ export class FlagService {
     });
     const newVersion = (maxVersionRow?.version ?? 0) + 1;
 
-    // Generate the R2 key (storage key): snapshots/{environmentId}/{version}.json
     const storageKey: string = `snapshots/${env.id}/${newVersion}.json`;
 
-    // Create the PENDING PublishedSnapshot record before uploading to R2.
-    // This ensures the DB record exists first; if R2 upload fails we can
-    // mark the snapshot FAILED while keeping the previous ACTIVE snapshot unchanged.
     const pendingSnapshot = await this.prisma.publishedSnapshot.create({
       data: {
         organizationId: resolvedOrgId,
@@ -1465,7 +1451,6 @@ export class FlagService {
       },
     });
 
-    // Upload to R2 outside of any DB transaction.
     let uploadFailed = false;
 
     try {
@@ -1499,13 +1484,7 @@ export class FlagService {
       };
     }
 
-    // Within a DB transaction, activate the new snapshot:
-    //   1. Transition the previous ACTIVE snapshot for this environment to SUPERSEDED.
-    //   2. Transition the new PENDING snapshot to ACTIVE.
     await this.prisma.$transaction(async (tx) => {
-      // Transition the previous ACTIVE snapshot for this environment to SUPERSEDED.
-      // We exclude the new snapshot being activated so we don't accidentally
-      // double-transition it or leave a stale ACTIVE row.
       await tx.publishedSnapshot.updateMany({
         where: {
           environmentId: env.id,
@@ -1518,7 +1497,6 @@ export class FlagService {
         },
       });
 
-      // Transition the new snapshot to ACTIVE.
       await tx.publishedSnapshot.update({
         where: { id: pendingSnapshot.id },
         data: {
@@ -1528,7 +1506,9 @@ export class FlagService {
       });
     });
 
-    // Do NOT increment env.draftRevision. The draft state is preserved.
+    await this.redisService
+      .getClient()
+      .set(`active-snapshot:${envId}`, pendingSnapshot.storageKey);
 
     return {
       success: true,

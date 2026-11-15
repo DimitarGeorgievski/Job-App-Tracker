@@ -4,6 +4,7 @@ import { RedisService } from '../src/platform/redis/redis.service';
 import { buildTestApp } from './helpers/build-test-app';
 import type { PostgresHealthCheck } from '../src/platform/health/postgres-health.token';
 import { HealthService } from '../src/platform/health/health.service';
+import { R2Service } from 'src/platform/storage/r2/r2.service';
 
 describe('Health endpoint (e2e)', () => {
   let app: NestFastifyApplication;
@@ -94,14 +95,23 @@ describe('Health endpoint (e2e)', () => {
       healthSpy.mockRestore();
     }
   });
-  it('evaluator starts without PostgreSQL and checks only Redis', async () => {
+  it('evaluator starts without PostgreSQL and checks Redis and R2', async () => {
     const evaluatorApp = await buildTestApp({
       role: 'evaluator',
       overrides: {
         DATABASE_URL: undefined,
         CORS_ORIGINS: undefined,
+        R2_ENDPOINT: 'https://example.r2.cloudflarestorage.com',
+        R2_BUCKET: 'squidflag-test',
+        R2_ACCESS_KEY_ID: 'test-access-key',
+        R2_SECRET_ACCESS_KEY: 'test-secret-key',
       },
     });
+    const r2Service = evaluatorApp.get(R2Service);
+
+    const r2Spy = jest
+      .spyOn(r2Service, 'headBucket')
+      .mockResolvedValue({ exists: true });
     try {
       const response = await evaluatorApp.inject({
         method: 'GET',
@@ -112,9 +122,11 @@ describe('Health endpoint (e2e)', () => {
         status: 'ok',
         dependencies: {
           redis: 'connected',
+          r2: 'connected',
         },
       });
     } finally {
+      r2Spy.mockRestore();
       await evaluatorApp.close();
     }
   });

@@ -14,6 +14,10 @@ describe('PrismaModule', () => {
     const config = parseEnv({
       APP_ROLE: 'evaluator',
       REDIS_URL: 'redis://localhost:6379',
+      R2_ENDPOINT: 'https://example.r2.cloudflarestorage.com',
+      R2_BUCKET: 'squidflag-test',
+      R2_ACCESS_KEY_ID: 'test-access-key',
+      R2_SECRET_ACCESS_KEY: 'test-secret-key',
     });
     const moduleRef = await Test.createTestingModule({
       imports: [PrismaModule.register(config)],
@@ -26,6 +30,10 @@ describe('PrismaModule', () => {
     const config = parseEnv({
       APP_ROLE: 'evaluator',
       REDIS_URL: 'redis://localhost:6379',
+      R2_ENDPOINT: 'https://example.r2.cloudflarestorage.com',
+      R2_BUCKET: 'squidflag-test',
+      R2_ACCESS_KEY_ID: 'test-access-key',
+      R2_SECRET_ACCESS_KEY: 'test-secret-key',
     });
     const moduleRef = await Test.createTestingModule({
       imports: [AppModule.register(config)],
@@ -38,6 +46,10 @@ describe('PrismaModule', () => {
     const config = parseEnv({
       APP_ROLE: 'evaluator',
       REDIS_URL: 'redis://localhost:6379',
+      R2_ENDPOINT: 'https://example.r2.cloudflarestorage.com',
+      R2_BUCKET: 'squidflag-test',
+      R2_ACCESS_KEY_ID: 'test-access-key',
+      R2_SECRET_ACCESS_KEY: 'test-secret-key',
     });
     const moduleRef = await Test.createTestingModule({
       imports: [EvaluatorAppModule.register(config)],

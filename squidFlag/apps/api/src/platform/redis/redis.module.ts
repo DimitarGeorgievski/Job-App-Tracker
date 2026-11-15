@@ -1,8 +1,9 @@
-import { Module } from '@nestjs/common';
+import { Global, Module } from '@nestjs/common';
 import { RedisService } from './redis.service';
 import { APP_ENV } from '../config/app-env.token';
 import type { AppEnv } from '../config/env.schema';
 
+@Global()
 @Module({})
 export class RedisModule {
   static register(config: AppEnv) {

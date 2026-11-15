@@ -1,5 +1,6 @@
 import {
   GetObjectCommand,
+  HeadBucketCommand,
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
@@ -24,6 +25,25 @@ export class R2Service implements OnModuleDestroy {
         },
         maxAttempts: 2,
       });
+    }
+  }
+
+  async headBucket(): Promise<{ exists: boolean; error?: Error }> {
+    if (!this.client) {
+      return { exists: false, error: new Error('R2 not configured') };
+    }
+    try {
+      await this.getClient().send(
+        new HeadBucketCommand({
+          Bucket: this.getBucket(),
+        }),
+      );
+      return { exists: true };
+    } catch (error) {
+      return {
+        exists: false,
+        error: error instanceof Error ? error : new Error(String(error)),
+      };
     }
   }
   async putObject(

@@ -3,12 +3,20 @@ import { HealthService } from '../src/platform/health/health.service';
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import type { RedisService } from '../src/platform/redis/redis.service';
 import type { AppEnv } from '../src/platform/config/env.schema';
+import { type R2Service } from 'src/platform/storage/r2/r2.service';
 
 type RedisServiceMock = {
   isHealthy: jest.Mock<() => Promise<boolean>>;
 };
 type PostgresHealthCheckMock = {
   isHealthy: jest.Mock<() => Promise<boolean>>;
+};
+type R2ServiceMock = {
+  headBucket: jest.Mock<() => Promise<{ exists: boolean }>>;
+};
+
+const r2Service: R2ServiceMock = {
+  headBucket: jest.fn<() => Promise<{ exists: boolean }>>(),
 };
 const postgresHealth: PostgresHealthCheckMock = {
   isHealthy: jest.fn<() => Promise<boolean>>(),
@@ -22,9 +30,11 @@ describe('HealthService', () => {
     jest.clearAllMocks();
     redisService.isHealthy.mockResolvedValue(true);
     postgresHealth.isHealthy.mockResolvedValue(true);
+    r2Service.headBucket.mockResolvedValue({ exists: true });
     service = new HealthService(
       { APP_ROLE: 'all' } as AppEnv,
       redisService as unknown as RedisService,
+      r2Service as unknown as R2Service,
       postgresHealth,
     );
   });
@@ -132,6 +142,7 @@ describe('HealthService', () => {
     service = new HealthService(
       { APP_ROLE: 'control' } as AppEnv,
       redisService as unknown as RedisService,
+      r2Service as unknown as R2Service,
     );
     const response = await expectUnavailable(service.checkReadiness());
     expect(response).toEqual({
@@ -148,13 +159,16 @@ describe('HealthService', () => {
     service = new HealthService(
       { APP_ROLE: 'evaluator' } as AppEnv,
       redisService as unknown as RedisService,
+      r2Service as unknown as R2Service,
     );
     await expect(service.checkReadiness()).resolves.toEqual({
       status: 'ok',
       dependencies: {
         redis: 'connected',
+        r2: 'connected',
       },
     });
+    expect(r2Service.headBucket).toHaveBeenCalledTimes(1);
     expect(redisService.isHealthy).toHaveBeenCalledTimes(1);
     expect(postgresHealth.isHealthy).not.toHaveBeenCalled();
   });

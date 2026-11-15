@@ -44,6 +44,10 @@ describe('parseEnv', () => {
       parseEnv({
         ...envWithoutDatabase,
         APP_ROLE: 'evaluator',
+        R2_ENDPOINT: 'https://example.r2.cloudflarestorage.com',
+        R2_BUCKET: 'squidflag-test',
+        R2_ACCESS_KEY_ID: 'test-access-key',
+        R2_SECRET_ACCESS_KEY: 'test-secret-key',
       }).APP_ROLE,
     ).toBe('evaluator');
   });
@@ -78,6 +82,10 @@ describe('parseEnv', () => {
       parseEnv({
         ...envWithoutOptionalValues,
         APP_ROLE: 'evaluator',
+        R2_ENDPOINT: 'https://example.r2.cloudflarestorage.com',
+        R2_BUCKET: 'squidflag-test',
+        R2_ACCESS_KEY_ID: 'test-access-key',
+        R2_SECRET_ACCESS_KEY: 'test-secret-key',
       }).APP_ROLE,
     ).toBe('evaluator');
   });

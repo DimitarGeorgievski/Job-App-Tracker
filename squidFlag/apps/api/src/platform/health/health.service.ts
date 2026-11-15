@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { DependencyChecks, HealthDependencies } from './health.type';
 import { RedisService } from '../redis/redis.service';
+import { R2Service } from '../storage/r2/r2.service';
 import {
   POSTGRES_HEALTH_CHECK,
   PostgresHealthCheck,
@@ -21,6 +22,7 @@ export class HealthService implements OnModuleDestroy {
   constructor(
     @Inject(APP_ENV) private readonly config: AppEnv,
     private readonly redisService: RedisService,
+    private readonly r2Service: R2Service,
     @Optional()
     @Inject(POSTGRES_HEALTH_CHECK)
     private readonly postgresHealth?: PostgresHealthCheck,
@@ -57,6 +59,9 @@ export class HealthService implements OnModuleDestroy {
     const dependencies: HealthDependencies = {
       redis: results.redis ? 'connected' : 'unavailable',
     };
+    if (results.r2 !== undefined) {
+      dependencies.r2 = results.r2 ? 'connected' : 'unavailable';
+    }
     if (results.postgres !== undefined) {
       dependencies.postgres = results.postgres ? 'connected' : 'unavailable';
     }
@@ -74,12 +79,21 @@ export class HealthService implements OnModuleDestroy {
   onModuleDestroy(): void {
     this.shuttingDown = true;
   }
+  private async checkR2(): Promise<boolean> {
+    try {
+      return await this.withTimeout(
+        this.r2Service.headBucket().then((result) => result.exists),
+        'R2',
+      );
+    } catch {
+      return false;
+    }
+  }
   private async performChecks(): Promise<DependencyChecks> {
     const redisCheck = this.checkRedis();
     if (this.config.APP_ROLE === 'evaluator') {
-      return {
-        redis: await redisCheck,
-      };
+      const [redis, r2] = await Promise.all([redisCheck, this.checkR2()]);
+      return { redis, r2 };
     }
     if (!this.postgresHealth) {
       return {
