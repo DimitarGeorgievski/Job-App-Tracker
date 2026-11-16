@@ -16,7 +16,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { conditionSchema } from '@squidflag/contracts';
 import { _CreateFlagDto, CreateFlagDto } from './dto/create-flag.dto';
 import { z } from 'zod';
-import { PublishedSnapshotStatus, type Prisma } from 'generated/prisma/client';
+import { PublishedSnapshotStatus, Prisma } from 'generated/prisma/client';
 import { CreateRuleDto as CreateRuleSchema } from './dto/create-rule.dto';
 import { UpdateRuleDto as UpdateRuleSchema } from './dto/update-rule.dto';
 import { UpdateFlagDto as UpdateFlagSchema } from './dto/update-flag.dto';
@@ -1425,31 +1425,98 @@ export class FlagService {
 
     const storageKey: string = `snapshots/${env.id}/${newVersion}.json`;
 
-    const pendingSnapshot = await this.prisma.publishedSnapshot.create({
-      data: {
-        organizationId: resolvedOrgId,
-        projectId: projId,
-        environmentId: env.id,
-        version: newVersion,
-        status: 'PENDING',
-        storageKey,
-        checksum,
-        sizeBytes: body.length,
-        draftRevision: env.draftRevision,
-        sourceVersion: undefined,
-        comment: undefined,
-        createdByUserId: userId,
-      },
+    let pendingSnapshot: Prisma.PublishedSnapshotGetPayload<{
       select: {
-        id: true,
-        version: true,
-        status: true,
-        storageKey: true,
-        checksum: true,
-        sizeBytes: true,
-        draftRevision: true,
-      },
-    });
+        id: true;
+        version: true;
+        status: true;
+        storageKey: true;
+        checksum: true;
+        sizeBytes: true;
+        draftRevision: true;
+      };
+    }> | null = null;
+    try {
+      pendingSnapshot = await this.prisma.publishedSnapshot.create({
+        data: {
+          organizationId: resolvedOrgId,
+          projectId: projId,
+          environmentId: env.id,
+          version: newVersion,
+          status: 'PENDING',
+          storageKey,
+          checksum,
+          sizeBytes: body.length,
+          draftRevision: env.draftRevision,
+          sourceVersion: undefined,
+          comment: undefined,
+          createdByUserId: userId,
+        },
+        select: {
+          id: true,
+          version: true,
+          status: true,
+          storageKey: true,
+          checksum: true,
+          sizeBytes: true,
+          draftRevision: true,
+        },
+      });
+    } catch (createError) {
+      if (
+        createError instanceof Prisma.PrismaClientKnownRequestError &&
+        createError.code === 'P2002'
+      ) {
+        const freshMax = await this.prisma.publishedSnapshot.findFirst({
+          where: { environmentId: env.id },
+          select: { version: true },
+          orderBy: { version: 'desc' },
+        });
+        const freshVersion = (freshMax?.version ?? 0) + 1;
+        try {
+          pendingSnapshot = await this.prisma.publishedSnapshot.create({
+            data: {
+              organizationId: resolvedOrgId,
+              projectId: projId,
+              environmentId: env.id,
+              version: freshVersion,
+              status: 'PENDING',
+              storageKey: `snapshots/${env.id}/${freshVersion}.json`,
+              checksum,
+              sizeBytes: body.length,
+              draftRevision: env.draftRevision,
+              sourceVersion: undefined,
+              comment: undefined,
+              createdByUserId: userId,
+            },
+          });
+        } catch (retryError) {
+          if (
+            retryError instanceof Prisma.PrismaClientKnownRequestError &&
+            retryError.code === 'P2002'
+          ) {
+            pendingSnapshot = null;
+          } else {
+            throw retryError;
+          }
+        }
+      } else {
+        throw createError;
+      }
+    }
+
+    if (pendingSnapshot === null) {
+      return {
+        success: false,
+        publishedSnapshot: {
+          id: '',
+          version: newVersion,
+          status: 'FAILED',
+          storageKey: `snapshots/${env.id}/${newVersion}.json`,
+        },
+        draftRevision: env.draftRevision,
+      };
+    }
 
     let uploadFailed = false;
 
@@ -1508,7 +1575,7 @@ export class FlagService {
 
     await this.redisService
       .getClient()
-      .set(`active-snapshot:${envId}`, pendingSnapshot.storageKey);
+      .set(`active-snapshot:${envId}`, pendingSnapshot.storageKey, 'EX', 1800);
 
     return {
       success: true,

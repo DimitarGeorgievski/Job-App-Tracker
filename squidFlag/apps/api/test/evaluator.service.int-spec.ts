@@ -14,6 +14,7 @@ import {
 import { EvaluatorService } from 'src/evaluator/evaluator.service';
 import { type RedisService } from 'src/platform/redis/redis.service';
 import { type R2Service } from 'src/platform/storage/r2/r2.service';
+import { MetricsService } from 'src/platform/metrics/metrics.service';
 
 const ENV_ID = '01934f2a-7b3c-7abc-8def-0123456789ab';
 const STORAGE_KEY = `snapshots/${ENV_ID}/1.json`;
@@ -65,21 +66,24 @@ describe('EvaluatorService', () => {
   let service: EvaluatorService;
   let redisClient: {
     get: jest.Mock<RedisClient['get']>;
+    set: jest.Mock<RedisClient['set']>;
   };
   let redisService: RedisService;
   let r2Service: {
     getObject: jest.Mock<R2Service['getObject']>;
   };
-
+  let metricsService: MetricsService;
   beforeEach(() => {
+    metricsService = new MetricsService();
     redisClient = {
       get: jest.fn<RedisClient['get']>(),
+      set: jest.fn<RedisClient['set']>(),
     };
     redisClient.get.mockResolvedValue(null);
+    redisClient.set.mockResolvedValue('OK');
     redisService = {
       getClient: () => redisClient as unknown as RedisClient,
     } as RedisService;
-
     r2Service = {
       getObject: jest.fn<R2Service['getObject']>(),
     };
@@ -87,6 +91,7 @@ describe('EvaluatorService', () => {
     service = new EvaluatorService(
       redisService,
       r2Service as unknown as R2Service,
+      metricsService,
     );
   });
 
@@ -153,16 +158,55 @@ describe('EvaluatorService', () => {
     describe('missing Redis coordination key', () => {
       beforeEach(() => {
         redisClient.get.mockResolvedValue(null);
-        r2Service.getObject.mockResolvedValue({
+        r2Service.getObject.mockRejectedValue(new Error('Object not found'));
+      });
+
+      it('recovers from R2 manifest when Redis key is missing', async () => {
+        // First call: retrieve manifest from R2
+        r2Service.getObject.mockResolvedValueOnce({
+          body: Buffer.from(JSON.stringify({ storageKey: STORAGE_KEY })),
+          checksum: 'abc123',
+        });
+        // Second call: retrieve snapshot using recovered storageKey
+        r2Service.getObject.mockResolvedValueOnce({
           body: Buffer.from(JSON.stringify(mkSnapshot)),
           checksum: 'abc123',
         });
+
+        const result = await service.evaluate(
+          'feature-a',
+          mkContext('US'),
+          ENV_ID,
+        );
+        expect(redisClient.set).toHaveBeenCalledWith(
+          `active-snapshot:${ENV_ID}`,
+          STORAGE_KEY,
+          'EX',
+          1800,
+        );
+        expect(redisClient.get).toHaveBeenCalledWith(
+          `active-snapshot:${ENV_ID}`,
+        );
+        expect(r2Service.getObject).toHaveBeenCalledWith(
+          `ACTIVE/${ENV_ID}/manifest.json`,
+        );
+        expect(r2Service.getObject).toHaveBeenCalledWith(STORAGE_KEY);
+        expect(result).toEqual(US_RESULT);
       });
-      it('throws when active snapshot key is missing', async () => {
+
+      it('throws when manifest is not available', async () => {
+        redisClient.get.mockResolvedValue(null);
+        r2Service.getObject.mockRejectedValueOnce(
+          new Error('Manifest not found'),
+        );
         await expect(
           service.evaluate('feature-a', mkContext('US'), ENV_ID),
-        ).rejects.toThrow();
-        expect(r2Service.getObject).not.toHaveBeenCalled();
+        ).rejects.toThrow(
+          `Active snapshot not found for environment: ${ENV_ID}`,
+        );
+        expect(r2Service.getObject).toHaveBeenCalledWith(
+          `ACTIVE/${ENV_ID}/manifest.json`,
+        );
       });
     });
     describe('Redis get error', () => {

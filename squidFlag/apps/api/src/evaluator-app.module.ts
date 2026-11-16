@@ -11,6 +11,7 @@ import { HealthService } from './platform/health/health.service';
 import { HealthController } from './platform/health/health.controller';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
+import { MetricsModule } from './platform/metrics/metrics.module';
 
 @Module({})
 export class EvaluatorAppModule {
@@ -20,6 +21,7 @@ export class EvaluatorAppModule {
       imports: [
         LoggerModule.forRoot(createPinoConfig(config)),
         RedisModule.register(config),
+        MetricsModule,
       ],
       controllers: [AppController, HealthController, EvaluatorController],
       providers: [
