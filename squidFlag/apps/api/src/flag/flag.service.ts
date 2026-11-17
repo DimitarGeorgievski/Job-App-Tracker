@@ -22,6 +22,11 @@ import { UpdateRuleDto as UpdateRuleSchema } from './dto/update-rule.dto';
 import { UpdateFlagDto as UpdateFlagSchema } from './dto/update-flag.dto';
 import { PinoLogger } from 'nestjs-pino';
 import { uuidRegex } from 'src/rbac/uuid-regex';
+import {
+  LOCK_ACQUIRE_SCRIPT,
+  LOCK_RELEASE_SCRIPT,
+} from './scripts/publish-lock.script';
+import { POINTER_WATERMARK_SCRIPT } from './scripts/snapshot-pointer.script';
 
 @Injectable()
 export class FlagService {
@@ -1319,31 +1324,33 @@ export class FlagService {
     if (!env) {
       throw new NotFoundException('Environment not found');
     }
-    const existingActive = await this.prisma.publishedSnapshot.findFirst({
-      where: {
-        environmentId: env.id,
-        status: 'ACTIVE',
+    const preLockExistingActive = await this.prisma.publishedSnapshot.findFirst(
+      {
+        where: {
+          environmentId: env.id,
+          status: 'ACTIVE',
+        },
+        select: {
+          id: true,
+          version: true,
+          status: true,
+          draftRevision: true,
+          storageKey: true,
+        },
       },
-      select: {
-        id: true,
-        version: true,
-        status: true,
-        draftRevision: true,
-        storageKey: true,
-      },
-    });
+    );
     if (
-      existingActive &&
-      existingActive.status === 'ACTIVE' &&
-      existingActive.draftRevision === env.draftRevision
+      preLockExistingActive &&
+      preLockExistingActive.status === 'ACTIVE' &&
+      preLockExistingActive.draftRevision === env.draftRevision
     ) {
       return {
         success: true,
         publishedSnapshot: {
-          id: existingActive.id,
-          version: existingActive.version,
-          status: existingActive.status,
-          storageKey: existingActive.storageKey,
+          id: preLockExistingActive.id,
+          version: preLockExistingActive.version,
+          status: preLockExistingActive.status,
+          storageKey: preLockExistingActive.storageKey,
         },
         draftRevision: env.draftRevision,
       };
@@ -1390,14 +1397,12 @@ export class FlagService {
             | 'exists'
             | 'versionEquals'
             | 'versionGt'
-            | 'versionGte'
             | 'versionLt'
             | 'versionLte';
           value: unknown;
         }>,
         result: rule.result,
       }));
-
       return {
         flagId: flag.id,
         enabled: config.enabled,
@@ -1413,6 +1418,68 @@ export class FlagService {
     const body = Buffer.from(JSON.stringify(payload, null, 2));
 
     const checksum = createHash('sha256').update(body).digest('hex');
+
+    const OWNER_TOKEN = crypto.randomUUID();
+    const LOCK_KEY = `publish-lock:${envId}`;
+    let lockAcquired = false;
+    let lockResult = '';
+    const MAX_LOCK_RETRIES = 10;
+    let retryCount = 0;
+    while (!lockAcquired && retryCount < MAX_LOCK_RETRIES) {
+      lockResult = (await this.redisService
+        .getClient()
+        .eval(LOCK_ACQUIRE_SCRIPT, 1, LOCK_KEY, OWNER_TOKEN, 300)) as string;
+      if (lockResult && lockResult === 'OK') {
+        await this.redisService.getClient().expire(LOCK_KEY, 300);
+        lockAcquired = true;
+      } else {
+        retryCount++;
+        await new Promise((r) => setTimeout(r, 100 * retryCount));
+      }
+    }
+    if (!lockAcquired) {
+      return {
+        success: false,
+        publishedSnapshot: {
+          id: '',
+          version: 0,
+          status: 'FAILED',
+          storageKey: '',
+        },
+        draftRevision: env.draftRevision,
+      };
+    }
+
+    const existingActive = await this.prisma.publishedSnapshot.findFirst({
+      where: {
+        environmentId: env.id,
+        status: 'ACTIVE',
+      },
+      select: {
+        id: true,
+        version: true,
+        status: true,
+        draftRevision: true,
+        storageKey: true,
+      },
+    });
+    if (
+      existingActive &&
+      existingActive.status === 'ACTIVE' &&
+      existingActive.draftRevision === env.draftRevision
+    ) {
+      await this.releasePublishLock(envId, OWNER_TOKEN);
+      return {
+        success: true,
+        publishedSnapshot: {
+          id: existingActive.id,
+          version: existingActive.version,
+          status: existingActive.status,
+          storageKey: existingActive.storageKey,
+        },
+        draftRevision: env.draftRevision,
+      };
+    }
 
     const maxVersionRow = await this.prisma.publishedSnapshot.findFirst({
       where: {
@@ -1482,8 +1549,10 @@ export class FlagService {
               version: freshVersion,
               status: 'PENDING',
               storageKey: `snapshots/${env.id}/${freshVersion}.json`,
-              checksum,
-              sizeBytes: body.length,
+              checksum: createHash('sha256')
+                .update(Buffer.from(JSON.stringify({ flags: [] })))
+                .digest('hex'),
+              sizeBytes: 0,
               draftRevision: env.draftRevision,
               sourceVersion: undefined,
               comment: undefined,
@@ -1495,17 +1564,30 @@ export class FlagService {
             retryError instanceof Prisma.PrismaClientKnownRequestError &&
             retryError.code === 'P2002'
           ) {
-            pendingSnapshot = null;
+            await this.releasePublishLock(envId, OWNER_TOKEN);
+            const consistentStorageKey = pendingSnapshot!.storageKey;
+            return {
+              success: false,
+              publishedSnapshot: {
+                id: '',
+                version: newVersion,
+                status: 'FAILED',
+                storageKey: consistentStorageKey,
+              },
+              draftRevision: env.draftRevision,
+            };
           } else {
             throw retryError;
           }
         }
       } else {
+        await this.releasePublishLock(envId, OWNER_TOKEN);
         throw createError;
       }
     }
 
     if (pendingSnapshot === null) {
+      await this.releasePublishLock(envId, OWNER_TOKEN);
       return {
         success: false,
         publishedSnapshot: {
@@ -1519,13 +1601,11 @@ export class FlagService {
     }
 
     let uploadFailed = false;
-
     try {
       if (!this.r2) {
         throw new Error('R2 service is not available');
       }
-
-      await this.r2.putObject(storageKey, body);
+      await this.r2.putObject(pendingSnapshot.storageKey, body);
     } catch {
       uploadFailed = true;
     }
@@ -1538,7 +1618,7 @@ export class FlagService {
           failureCode: 'R2_UPLOAD_FAILED',
         },
       });
-
+      await this.releasePublishLock(envId, OWNER_TOKEN);
       return {
         success: false,
         publishedSnapshot: {
@@ -1573,19 +1653,102 @@ export class FlagService {
       });
     });
 
-    await this.redisService
-      .getClient()
-      .set(`active-snapshot:${envId}`, pendingSnapshot.storageKey, 'EX', 1800);
+    let pointerUpdateResult: [number, number];
+    try {
+      const client = this.redisService.getClient();
+      pointerUpdateResult = (await client.eval(
+        POINTER_WATERMARK_SCRIPT,
+        2,
+        `active-snapshot:${envId}`,
+        `active-snapshot-wm:${envId}`,
+        pendingSnapshot.storageKey,
+        pendingSnapshot.version,
+      )) as [number, number];
+    } catch (error) {
+      this.logger.error(
+        { err: error, envId, storageKey: pendingSnapshot.storageKey },
+        'Redis pointer update failed',
+      );
 
-    return {
-      success: true,
-      publishedSnapshot: {
-        id: pendingSnapshot.id,
-        version: pendingSnapshot.version,
-        status: 'ACTIVE',
-        storageKey: pendingSnapshot.storageKey,
-      },
-      draftRevision: env.draftRevision,
-    };
+      await this.releasePublishLock(envId, OWNER_TOKEN);
+
+      return {
+        success: false,
+        publishedSnapshot: {
+          id: pendingSnapshot.id,
+          version: pendingSnapshot.version,
+          status: 'FAILED',
+          storageKey: pendingSnapshot.storageKey,
+        },
+        draftRevision: env.draftRevision,
+      };
+    }
+    this.logger.info({
+      pointerUpdateResult,
+      envId,
+      version: pendingSnapshot.version,
+    });
+    if (
+      !Array.isArray(pointerUpdateResult) ||
+      pointerUpdateResult.length !== 2 ||
+      !Number.isInteger(pointerUpdateResult[0]) ||
+      !Number.isInteger(pointerUpdateResult[1]) ||
+      pointerUpdateResult[0] !== 0
+    ) {
+      await this.releasePublishLock(envId, OWNER_TOKEN);
+
+      return {
+        success: false,
+        publishedSnapshot: {
+          id: pendingSnapshot.id,
+          version: pendingSnapshot.version,
+          status: 'FAILED',
+          storageKey: pendingSnapshot.storageKey,
+        },
+        draftRevision: env.draftRevision,
+      };
+    }
+    try {
+      await this.r2.putObject(
+        `ACTIVE/${envId}/manifest.json`,
+        Buffer.from(
+          JSON.stringify({
+            storageKey: pendingSnapshot.storageKey,
+          }),
+        ),
+      );
+    } catch {
+      this.logger.error(
+        `Manifest write failed for environment ${envId} after successful PostgreSQL activation and Redis sync`,
+      );
+    }
+    try {
+      return {
+        success: true,
+        publishedSnapshot: {
+          id: pendingSnapshot.id,
+          version: pendingSnapshot.version,
+          status: 'ACTIVE',
+          storageKey: pendingSnapshot.storageKey,
+        },
+        draftRevision: env.draftRevision,
+      };
+    } finally {
+      await this.releasePublishLock(envId, OWNER_TOKEN);
+    }
+  }
+  private async releasePublishLock(
+    envId: string,
+    ownerToken: string,
+  ): Promise<void> {
+    const client = this.redisService.getClient();
+    const LOCK_KEY = `publish-lock:${envId}`;
+    try {
+      await client.eval(LOCK_RELEASE_SCRIPT, 1, LOCK_KEY, ownerToken);
+    } catch {
+      this.logger.warn(
+        `Publish lock release failed for environment ${envId}; key will self-expire after lease`,
+      );
+    }
   }
 }

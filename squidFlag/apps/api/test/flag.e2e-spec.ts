@@ -4,6 +4,7 @@ import {
   it,
   beforeAll,
   afterAll,
+  beforeEach,
   afterEach,
 } from '@jest/globals';
 import { HttpStatus } from '@nestjs/common';
@@ -14,6 +15,7 @@ import { ACCESS_COOKIE } from '../src/auth/auth.constants';
 import { PrismaService } from '../src/platform/database/prisma.service';
 import { randomUUID, createHash } from 'node:crypto';
 import { MockR2Service } from './mocks/mock-r2.service';
+import { RedisService } from 'src/platform/redis/redis.service';
 
 interface FlagCondition {
   attribute: string;
@@ -1528,15 +1530,27 @@ describe('FlagController (e2e)', () => {
     });
 
     describe('Publishing', () => {
-      beforeAll(async () => {
-        // Clean up any existing PublishedSnapshot records for test isolation
+      const clearPublishState = async (): Promise<void> => {
+        const redis = app.get(RedisService).getClient();
+
+        await redis.del(
+          `active-snapshot:${E2E_FIXTURES.environment.id}`,
+          `active-snapshot-wm:${E2E_FIXTURES.environment.id}`,
+          `publish-lock:${E2E_FIXTURES.environment.id}`,
+        );
+
         await prisma.publishedSnapshot.deleteMany({
           where: {
             environmentId: E2E_FIXTURES.environment.id,
           },
         });
-
-        // Create a flag with rules for publishing tests
+      };
+      beforeAll(async () => {
+        await prisma.publishedSnapshot.deleteMany({
+          where: {
+            environmentId: E2E_FIXTURES.environment.id,
+          },
+        });
         const createFlagResult = await app.inject({
           method: 'POST',
           url:
@@ -1561,18 +1575,14 @@ describe('FlagController (e2e)', () => {
           throw new Error('Flag not found after creation');
         }
       });
-
-      afterEach(async () => {
-        // Clean up PublishedSnapshot after each test for isolation
-        await prisma.publishedSnapshot.deleteMany({
-          where: {
-            environmentId: E2E_FIXTURES.environment.id,
-          },
-        });
+      beforeEach(async () => {
+        await clearPublishState();
       });
 
+      afterEach(async () => {
+        await clearPublishState();
+      });
       afterAll(async () => {
-        // Clean up PublishedSnapshot records to ensure test isolation
         await prisma.publishedSnapshot.deleteMany({
           where: {
             environmentId: E2E_FIXTURES.environment.id,
@@ -1581,7 +1591,6 @@ describe('FlagController (e2e)', () => {
       });
 
       beforeAll(async () => {
-        // Add a rule to the flag
         const addRuleResult = await app.inject({
           method: 'POST',
           url: `/flags/publish-test-flag/rules?orgId=${E2E_FIXTURES.organization.id}&projId=${E2E_FIXTURES.project.id}&envId=${E2E_FIXTURES.environment.id}`,
@@ -1621,27 +1630,55 @@ describe('FlagController (e2e)', () => {
       });
 
       it('should be idempotent when publishing the same draftRevision', async () => {
-        // Publish again with the same draftRevision - should return existing ACTIVE
-        const result = await app.inject({
+        const url =
+          '/flags/publish-test-flag/publish?orgId=' +
+          E2E_FIXTURES.organization.id +
+          '&projId=' +
+          E2E_FIXTURES.project.id +
+          '&envId=' +
+          E2E_FIXTURES.environment.id;
+
+        const firstResult = await app.inject({
           method: 'POST',
-          url:
-            '/flags/publish-test-flag/publish?orgId=' +
-            E2E_FIXTURES.organization.id +
-            '&projId=' +
-            E2E_FIXTURES.project.id +
-            '&envId=' +
-            E2E_FIXTURES.environment.id,
+          url,
           headers: headersFor(E2E_FIXTURES.user),
         });
-        expect(result.statusCode).toBe(HttpStatus.OK);
-        const body = result.json<PublishResponse>();
-        expect(body.success).toBe(true);
-        expect(body.publishedSnapshot.status).toBe('ACTIVE');
-        expect(body.publishedSnapshot.version).toBe(1);
+
+        expect(firstResult.statusCode).toBe(HttpStatus.OK);
+
+        const firstBody = firstResult.json<PublishResponse>();
+
+        expect(firstBody.success).toBe(true);
+        expect(firstBody.publishedSnapshot.status).toBe('ACTIVE');
+        expect(firstBody.publishedSnapshot.version).toBe(1);
+
+        const secondResult = await app.inject({
+          method: 'POST',
+          url,
+          headers: headersFor(E2E_FIXTURES.user),
+        });
+
+        expect(secondResult.statusCode).toBe(HttpStatus.OK);
+
+        const secondBody = secondResult.json<PublishResponse>();
+
+        expect(secondBody.success).toBe(true);
+        expect(secondBody.publishedSnapshot.status).toBe('ACTIVE');
+        expect(secondBody.publishedSnapshot.version).toBe(1);
+
+        const snapshots = await prisma.publishedSnapshot.findMany({
+          where: {
+            environmentId: E2E_FIXTURES.environment.id,
+          },
+        });
+
+        expect(snapshots).toHaveLength(1);
+        expect(snapshots[0]?.version).toBe(1);
+        expect(snapshots[0]?.status).toBe('ACTIVE');
+        expect(snapshots).toHaveLength(1);
       });
 
       it('should transition previous ACTIVE to SUPERSEDED after draft modification', async () => {
-        // First publish creates version 1 ACTIVE
         await app.inject({
           method: 'POST',
           url:
@@ -1654,7 +1691,6 @@ describe('FlagController (e2e)', () => {
           headers: headersFor(E2E_FIXTURES.user),
         });
 
-        // Make a real draft modification (add a rule) between publishes
         await app.inject({
           method: 'POST',
           url: `/flags/publish-test-flag/rules?orgId=${E2E_FIXTURES.organization.id}&projId=${E2E_FIXTURES.project.id}&envId=${E2E_FIXTURES.environment.id}`,
@@ -1672,7 +1708,6 @@ describe('FlagController (e2e)', () => {
           headers: headersFor(E2E_FIXTURES.user),
         });
 
-        // Second publish should create version 2 and make version 1 SUPERSEDED
         const result2 = await app.inject({
           method: 'POST',
           url:
@@ -1686,7 +1721,6 @@ describe('FlagController (e2e)', () => {
         });
         expect(result2.statusCode).toBe(HttpStatus.OK);
 
-        // Check that only one ACTIVE snapshot exists
         const snapshots = await prisma.publishedSnapshot.findMany({
           where: { environmentId: E2E_FIXTURES.environment.id },
           orderBy: { version: 'desc' },
@@ -1695,19 +1729,16 @@ describe('FlagController (e2e)', () => {
         expect(snapshots[0]?.status).toBe('ACTIVE');
         expect(snapshots[0]?.version).toBe(2);
 
-        // Check that the previous version is SUPERSEDED
         const superseded = snapshots.find((s) => s.version === 1);
         expect(superseded?.status).toBe('SUPERSEDED');
       });
 
       it('should preserve draftRevision after publish', async () => {
-        // Get current draftRevision before publish
         const beforePublish = await prisma.environment.findFirst({
           where: { id: E2E_FIXTURES.environment.id },
           select: { draftRevision: true },
         });
 
-        // Publish snapshot
         const result = await app.inject({
           method: 'POST',
           url:
@@ -1721,7 +1752,6 @@ describe('FlagController (e2e)', () => {
         });
         expect(result.statusCode).toBe(HttpStatus.OK);
 
-        // Check that draftRevision was NOT incremented
         const afterPublish = await prisma.environment.findFirst({
           where: { id: E2E_FIXTURES.environment.id },
           select: { draftRevision: true },
@@ -1730,8 +1760,6 @@ describe('FlagController (e2e)', () => {
       });
 
       it('should result in FAILED when R2 upload fails', async () => {
-        // Clean up any existing PublishedSnapshot records so the idempotency
-        // check does not short-circuit the R2 failure path.
         await prisma.publishedSnapshot.deleteMany({
           where: { environmentId: E2E_FIXTURES.environment.id },
         });
@@ -1771,7 +1799,6 @@ describe('FlagController (e2e)', () => {
       });
 
       it('should allocate correct snapshot version with draft modification', async () => {
-        // Establish baseline: first publish creates version 1
         const result1 = await app.inject({
           method: 'POST',
           url:
@@ -1788,7 +1815,6 @@ describe('FlagController (e2e)', () => {
           1,
         );
 
-        // Make a real draft modification between publishes (add a rule)
         await app.inject({
           method: 'POST',
           url: `/flags/publish-test-flag/rules?orgId=${E2E_FIXTURES.organization.id}&projId=${E2E_FIXTURES.project.id}&envId=${E2E_FIXTURES.environment.id}`,
@@ -1806,7 +1832,6 @@ describe('FlagController (e2e)', () => {
           headers: headersFor(E2E_FIXTURES.user),
         });
 
-        // Second publish should create version 2
         const result2 = await app.inject({
           method: 'POST',
           url:
@@ -1823,7 +1848,6 @@ describe('FlagController (e2e)', () => {
           2,
         );
 
-        // Verify in DB
         const dbSnapshot = await prisma.publishedSnapshot.findFirst({
           where: { version: 2 },
           select: { version: true, status: true },
@@ -1831,7 +1855,6 @@ describe('FlagController (e2e)', () => {
         expect(dbSnapshot?.version).toBe(2);
         expect(dbSnapshot?.status).toBe('ACTIVE');
 
-        // Verify version 1 is SUPERSEDED
         const v1Snapshot = await prisma.publishedSnapshot.findFirst({
           where: { version: 1 },
           select: { version: true, status: true },
