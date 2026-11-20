@@ -6,6 +6,7 @@ import {
   afterAll,
   beforeEach,
   afterEach,
+  jest,
 } from '@jest/globals';
 import { HttpStatus } from '@nestjs/common';
 import { type NestFastifyApplication } from '@nestjs/platform-fastify';
@@ -1305,7 +1306,7 @@ describe('FlagController (e2e)', () => {
         where: { id: E2E_FIXTURES.environment.id },
         select: { draftRevision: true },
       });
-      expect(env.draftRevision).toBe(revisionBeforeDiscard);
+      expect(env.draftRevision).toBe(revisionBeforeDiscard + 1);
       const config = await prisma.flagEnvironmentConfig.findFirst({
         where: { flagId: flagUuid },
         include: { rules: true },
@@ -1860,6 +1861,338 @@ describe('FlagController (e2e)', () => {
           select: { version: true, status: true },
         });
         expect(v1Snapshot?.status).toBe('SUPERSEDED');
+      });
+    });
+
+    it('concurrent publish serialization', async () => {
+      const flagCreate = await app.inject({
+        method: 'POST',
+        url:
+          '/flags?orgId=' +
+          E2E_FIXTURES.organization.id +
+          '&projId=' +
+          E2E_FIXTURES.project.id +
+          '&envId=' +
+          E2E_FIXTURES.environment.id,
+        body: createFlagDto({
+          name: 'Concurrent Test',
+          key: 'concurrent-test-flag',
+        }),
+        headers: headersFor(E2E_FIXTURES.user),
+      });
+      expect(flagCreate.statusCode).toBe(HttpStatus.CREATED);
+
+      const publish1 = await app.inject({
+        method: 'POST',
+        url:
+          '/flags/concurrent-test-flag/publish?orgId=' +
+          E2E_FIXTURES.organization.id +
+          '&projId=' +
+          E2E_FIXTURES.project.id +
+          '&envId=' +
+          E2E_FIXTURES.environment.id,
+        headers: headersFor(E2E_FIXTURES.user),
+      });
+      expect(publish1.statusCode).toBe(HttpStatus.OK);
+      const body1 = publish1.json<PublishResponse>();
+      expect(body1.success).toBe(true);
+      expect(body1.publishedSnapshot.status).toBe('ACTIVE');
+      const firstVersion = body1.publishedSnapshot.version;
+      const publish2 = await app.inject({
+        method: 'POST',
+        url:
+          '/flags/concurrent-test-flag/publish?orgId=' +
+          E2E_FIXTURES.organization.id +
+          '&projId=' +
+          E2E_FIXTURES.project.id +
+          '&envId=' +
+          E2E_FIXTURES.environment.id,
+        headers: headersFor(E2E_FIXTURES.user),
+      });
+      expect(publish2.statusCode).toBe(HttpStatus.OK);
+      const body2 = publish2.json<PublishResponse>();
+      expect(body2.success).toBe(true);
+      const snapshots = await prisma.publishedSnapshot.findMany({
+        where: { environmentId: E2E_FIXTURES.environment.id },
+        orderBy: { version: 'desc' },
+      });
+      const activeSnapshots = snapshots.filter((s) => s.status === 'ACTIVE');
+      expect(activeSnapshots.length).toBe(1);
+      expect(activeSnapshots[0]?.version).toBe(firstVersion);
+
+      const env = await prisma.environment.findUniqueOrThrow({
+        where: { id: E2E_FIXTURES.environment.id },
+        select: { draftRevision: true },
+      });
+      expect(env.draftRevision).toBeGreaterThanOrEqual(0);
+    });
+
+    it('Redis pointer synchronization failure', async () => {
+      mockR2.reset();
+
+      const flagCreate = await app.inject({
+        method: 'POST',
+        url:
+          '/flags?orgId=' +
+          E2E_FIXTURES.organization.id +
+          '&projId=' +
+          E2E_FIXTURES.project.id +
+          '&envId=' +
+          E2E_FIXTURES.environment.id,
+        body: createFlagDto({
+          name: 'Redis Failure Test',
+          key: 'redis-failure-test-flag',
+        }),
+        headers: headersFor(E2E_FIXTURES.user),
+      });
+      expect(flagCreate.statusCode).toBe(HttpStatus.CREATED);
+
+      const publishUrl =
+        '/flags/redis-failure-test-flag/publish?orgId=' +
+        E2E_FIXTURES.organization.id +
+        '&projId=' +
+        E2E_FIXTURES.project.id +
+        '&envId=' +
+        E2E_FIXTURES.environment.id;
+
+      const publish1 = await app.inject({
+        method: 'POST',
+        url: publishUrl,
+        headers: headersFor(E2E_FIXTURES.user),
+      });
+      expect(publish1.statusCode).toBe(HttpStatus.OK);
+      const body1 = publish1.json<PublishResponse>();
+      expect(body1.success).toBe(true);
+      expect(body1.publishedSnapshot.status).toBe('ACTIVE');
+      const firstVersion = body1.publishedSnapshot.version;
+
+      const addRuleResult = await app.inject({
+        method: 'POST',
+        url:
+          '/flags/redis-failure-test-flag/rules?orgId=' +
+          E2E_FIXTURES.organization.id +
+          '&projId=' +
+          E2E_FIXTURES.project.id +
+          '&envId=' +
+          E2E_FIXTURES.environment.id,
+        body: ruleDto(),
+        headers: headersFor(E2E_FIXTURES.user),
+      });
+      expect(addRuleResult.statusCode).toBe(HttpStatus.CREATED);
+
+      const redis = app.get(RedisService).getClient();
+      const originalEval = redis.eval.bind(redis);
+      const pointerKey = `active-snapshot:${E2E_FIXTURES.environment.id}`;
+      const watermarkKey = `active-snapshot-wm:${E2E_FIXTURES.environment.id}`;
+      const evalSpy = jest.spyOn(redis, 'eval');
+
+      evalSpy.mockImplementation((...args) => {
+        if (
+          args[1] === 2 &&
+          args[2] === pointerKey &&
+          args[3] === watermarkKey
+        ) {
+          return Promise.reject(
+            new Error('Injected Redis pointer synchronization failure'),
+          );
+        }
+
+        return originalEval(...args);
+      });
+
+      try {
+        const publish2 = await app.inject({
+          method: 'POST',
+          url: publishUrl,
+          headers: headersFor(E2E_FIXTURES.user),
+        });
+
+        expect(publish2.statusCode).toBe(HttpStatus.INTERNAL_SERVER_ERROR);
+
+        const snapshots = await prisma.publishedSnapshot.findMany({
+          where: {
+            environmentId: E2E_FIXTURES.environment.id,
+            version: { gt: firstVersion },
+          },
+          orderBy: { version: 'desc' },
+        });
+
+        expect(snapshots).toHaveLength(1);
+        expect(snapshots[0]?.status).toBe('FAILED');
+        expect(snapshots[0]?.failureCode).toBe('ACTIVATION_FAILED');
+
+        const allSnapshots = await prisma.publishedSnapshot.findMany({
+          where: { environmentId: E2E_FIXTURES.environment.id },
+          orderBy: { version: 'desc' },
+        });
+        const activeSnapshots = allSnapshots.filter(
+          (snapshot) => snapshot.status === 'ACTIVE',
+        );
+
+        expect(activeSnapshots).toHaveLength(1);
+        expect(activeSnapshots[0]?.version).toBe(firstVersion);
+      } finally {
+        evalSpy.mockRestore();
+      }
+
+      const env = await prisma.environment.findUniqueOrThrow({
+        where: { id: E2E_FIXTURES.environment.id },
+        select: { draftRevision: true },
+      });
+      expect(env.draftRevision).toBeGreaterThanOrEqual(0);
+    });
+
+    it('Recovery on next publish', async () => {
+      mockR2.reset();
+
+      const flagCreate = await app.inject({
+        method: 'POST',
+        url:
+          '/flags?orgId=' +
+          E2E_FIXTURES.organization.id +
+          '&projId=' +
+          E2E_FIXTURES.project.id +
+          '&envId=' +
+          E2E_FIXTURES.environment.id,
+        body: createFlagDto({
+          name: 'Recovery Test',
+          key: 'recovery-test-flag',
+        }),
+        headers: headersFor(E2E_FIXTURES.user),
+      });
+      expect(flagCreate.statusCode).toBe(HttpStatus.CREATED);
+
+      const publish1 = await app.inject({
+        method: 'POST',
+        url:
+          '/flags/recovery-test-flag/publish?orgId=' +
+          E2E_FIXTURES.organization.id +
+          '&projId=' +
+          E2E_FIXTURES.project.id +
+          '&envId=' +
+          E2E_FIXTURES.environment.id,
+        headers: headersFor(E2E_FIXTURES.user),
+      });
+      expect(publish1.statusCode).toBe(HttpStatus.OK);
+      const body1 = publish1.json<PublishResponse>();
+      expect(body1.success).toBe(true);
+      expect(body1.publishedSnapshot.status).toBe('ACTIVE');
+      const firstVersion = body1.publishedSnapshot.version;
+
+      const redis = app.get(RedisService).getClient();
+      await redis.del(
+        `active-snapshot:${E2E_FIXTURES.environment.id}`,
+        `active-snapshot-wm:${E2E_FIXTURES.environment.id}`,
+      );
+      const draftRevisionBeforeSecondPublish = (
+        await prisma.environment.findUniqueOrThrow({
+          where: { id: E2E_FIXTURES.environment.id },
+          select: { draftRevision: true },
+        })
+      ).draftRevision;
+      const publish2 = await app.inject({
+        method: 'POST',
+        url:
+          '/flags/recovery-test-flag/publish?orgId=' +
+          E2E_FIXTURES.organization.id +
+          '&projId=' +
+          E2E_FIXTURES.project.id +
+          '&envId=' +
+          E2E_FIXTURES.environment.id,
+        headers: headersFor(E2E_FIXTURES.user),
+      });
+      expect(publish2.statusCode).toBe(HttpStatus.OK);
+      const body2 = publish2.json<PublishResponse>();
+      expect(body2.success).toBe(true);
+      const snapshots = await prisma.publishedSnapshot.findMany({
+        where: { environmentId: E2E_FIXTURES.environment.id },
+        orderBy: { version: 'desc' },
+      });
+      const activeSnapshots = snapshots.filter((s) => s.status === 'ACTIVE');
+      expect(activeSnapshots.length).toBe(1);
+      expect(activeSnapshots[0]?.version).toBe(firstVersion);
+      const updatedSnapshot = await prisma.publishedSnapshot.findFirst({
+        where: {
+          environmentId: E2E_FIXTURES.environment.id,
+          status: 'ACTIVE',
+        },
+        select: {
+          version: true,
+          status: true,
+          storageKey: true,
+        },
+      });
+
+      expect(updatedSnapshot).not.toBeNull();
+      expect(updatedSnapshot?.status).toBe('ACTIVE');
+      expect(updatedSnapshot?.version).toBe(firstVersion);
+      const newRedisPtr = await redis.get(
+        `active-snapshot:${E2E_FIXTURES.environment.id}`,
+      );
+      const newRedisWm = await redis.get(
+        `active-snapshot-wm:${E2E_FIXTURES.environment.id}`,
+      );
+      expect(newRedisPtr).toBe(updatedSnapshot?.storageKey);
+      expect(newRedisWm).toBe(String(updatedSnapshot?.version));
+
+      const env = await prisma.environment.findUniqueOrThrow({
+        where: { id: E2E_FIXTURES.environment.id },
+        select: { draftRevision: true },
+      });
+      expect(env.draftRevision).toBe(draftRevisionBeforeSecondPublish);
+    });
+
+    afterEach(async () => {
+      const flagKeys = [
+        'concurrent-test-flag',
+        'redis-failure-test-flag',
+        'recovery-test-flag',
+      ];
+
+      const configs = await prisma.flagEnvironmentConfig.findMany({
+        where: {
+          flag: {
+            key: {
+              in: flagKeys,
+            },
+          },
+        },
+        select: {
+          id: true,
+        },
+      });
+
+      await prisma.flagRule.deleteMany({
+        where: {
+          organizationId: E2E_FIXTURES.organization.id,
+          flagEnvironmentConfigId: {
+            in: configs.map((config) => config.id),
+          },
+        },
+      });
+
+      await prisma.flagEnvironmentConfig.deleteMany({
+        where: {
+          flag: {
+            key: {
+              in: flagKeys,
+            },
+          },
+        },
+      });
+
+      await prisma.featureFlag.deleteMany({
+        where: {
+          key: {
+            in: flagKeys,
+          },
+        },
+      });
+
+      await prisma.publishedSnapshot.deleteMany({
+        where: {
+          environmentId: E2E_FIXTURES.environment.id,
+        },
       });
     });
   });

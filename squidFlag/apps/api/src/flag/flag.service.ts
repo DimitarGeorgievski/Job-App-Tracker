@@ -39,6 +39,72 @@ export class FlagService {
     this.logger.setContext(FlagService.name);
   }
 
+  private async getActiveSnapshotIfCurrent(
+    envId: string,
+    draftRevision: number,
+  ): Promise<{
+    id: string;
+    version: number;
+    status: PublishedSnapshotStatus;
+    storageKey: string;
+  } | null> {
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`
+      SELECT 1
+      FROM "Environment"
+      WHERE id = ${envId}
+      FOR UPDATE
+    `;
+      const environment = await tx.environment.findUnique({
+        where: { id: envId },
+        select: { draftRevision: true },
+      });
+
+      if (!environment || environment.draftRevision !== draftRevision) {
+        return null;
+      }
+
+      const activeSnapshot = await tx.publishedSnapshot.findFirst({
+        where: {
+          environmentId: envId,
+          status: 'ACTIVE',
+          draftRevision,
+        },
+        select: {
+          id: true,
+          version: true,
+          status: true,
+          storageKey: true,
+        },
+      });
+
+      if (!activeSnapshot) {
+        return null;
+      }
+
+      const result = await this.redisService
+        .getClient()
+        .eval(
+          POINTER_WATERMARK_SCRIPT,
+          2,
+          `active-snapshot:${envId}`,
+          `active-snapshot-wm:${envId}`,
+          activeSnapshot.version,
+          activeSnapshot.storageKey,
+        );
+
+      if (
+        !Array.isArray(result) ||
+        result.length !== 2 ||
+        Number(result[0]) !== 0
+      ) {
+        throw new Error('Redis pointer synchronization failed');
+      }
+
+      return activeSnapshot;
+    });
+  }
+
   private async resolveOrganizationId(
     orgId: string | undefined,
     projId: string | undefined,
@@ -104,6 +170,12 @@ export class FlagService {
     const validatedDto = validation.data;
     const resolvedOrgId = await this.resolveOrganizationId(orgId, projId);
     return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`
+      SELECT 1
+      FROM "Environment"
+      WHERE id = ${envId}
+      FOR UPDATE
+    `;
       const env = await tx.environment.findFirst({
         where: {
           id: envId,
@@ -341,6 +413,12 @@ export class FlagService {
     const resolvedOrgId = await this.resolveOrganizationId(orgId, projId);
 
     return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`
+      SELECT 1
+      FROM "Environment"
+      WHERE id = ${envId}
+      FOR UPDATE
+    `;
       const env = await tx.environment.findFirst({
         where: {
           id: envId,
@@ -471,6 +549,12 @@ export class FlagService {
     const resolvedOrgId = await this.resolveOrganizationId(orgId, projId);
 
     return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`
+      SELECT 1
+      FROM "Environment"
+      WHERE id = ${envId}
+      FOR UPDATE
+    `;
       const env = await tx.environment.findFirst({
         where: {
           id: envId,
@@ -582,6 +666,12 @@ export class FlagService {
     }
 
     return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`
+      SELECT 1
+      FROM "Environment"
+      WHERE id = ${envId}
+      FOR UPDATE
+    `;
       const env = await tx.environment.findFirst({
         where: {
           id: envId,
@@ -647,6 +737,12 @@ export class FlagService {
     const validatedDto = validation.data;
     const resolvedOrgId = await this.resolveOrganizationId(orgId, projId);
     return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`
+      SELECT 1
+      FROM "Environment"
+      WHERE id = ${envId}
+      FOR UPDATE
+    `;
       const env = await tx.environment.findFirst({
         where: {
           id: envId,
@@ -759,6 +855,12 @@ export class FlagService {
     const validatedDto = validation.data;
     const resolvedOrgId = await this.resolveOrganizationId(orgId, projId);
     return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`
+      SELECT 1
+      FROM "Environment"
+      WHERE id = ${envId}
+      FOR UPDATE
+    `;
       const env = await tx.environment.findFirst({
         where: {
           id: envId,
@@ -876,6 +978,12 @@ export class FlagService {
     const resolvedOrgId = await this.resolveOrganizationId(orgId, projId);
 
     return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`
+      SELECT 1
+      FROM "Environment"
+      WHERE id = ${envId}
+      FOR UPDATE
+    `;
       const env = await tx.environment.findFirst({
         where: {
           id: envId,
@@ -987,6 +1095,12 @@ export class FlagService {
     }
 
     return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`
+      SELECT 1
+      FROM "Environment"
+      WHERE id = ${envId}
+      FOR UPDATE
+    `;
       const env = await tx.environment.findFirst({
         where: {
           id: envId,
@@ -1054,7 +1168,7 @@ export class FlagService {
       const parsedBody: unknown = JSON.parse(bodyString);
       const payload: EnvironmentSnapshotPayload =
         EnvironmentSnapshotPayloadDto.parse(parsedBody);
-      return this.restoreFromSnapshot(
+      await this.restoreFromSnapshot(
         tx,
         env.id,
         resolvedOrgId,
@@ -1062,6 +1176,17 @@ export class FlagService {
         flags,
         payload,
       );
+      await tx.environment.update({
+        where: { id: env.id },
+        data: {
+          draftRevision: {
+            increment: 1,
+          },
+        },
+      });
+      return {
+        success: true,
+      };
     });
   }
   private async restoreFromSnapshot(
@@ -1198,6 +1323,12 @@ export class FlagService {
     }
 
     return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`
+      SELECT 1
+      FROM "Environment"
+      WHERE id = ${envId}
+      FOR UPDATE
+    `;
       const env = await tx.environment.findFirst({
         where: {
           id: envId,
@@ -1214,7 +1345,9 @@ export class FlagService {
       const targetSnapshot = await tx.publishedSnapshot.findFirst({
         where: {
           environmentId: env.id,
-          status: 'ACTIVE',
+          status: {
+            in: ['ACTIVE', 'SUPERSEDED'],
+          },
           version: body.targetVersion,
         },
         select: {
@@ -1270,7 +1403,7 @@ export class FlagService {
         },
       });
 
-      return this.restoreFromSnapshot(
+      await this.restoreFromSnapshot(
         tx,
         env.id,
         resolvedOrgId,
@@ -1278,6 +1411,17 @@ export class FlagService {
         flags,
         payload,
       );
+      await tx.environment.update({
+        where: { id: env.id },
+        data: {
+          draftRevision: {
+            increment: 1,
+          },
+        },
+      });
+      return {
+        success: true,
+      };
     });
   }
   async publishSnapshot(
@@ -1323,37 +1467,6 @@ export class FlagService {
 
     if (!env) {
       throw new NotFoundException('Environment not found');
-    }
-    const preLockExistingActive = await this.prisma.publishedSnapshot.findFirst(
-      {
-        where: {
-          environmentId: env.id,
-          status: 'ACTIVE',
-        },
-        select: {
-          id: true,
-          version: true,
-          status: true,
-          draftRevision: true,
-          storageKey: true,
-        },
-      },
-    );
-    if (
-      preLockExistingActive &&
-      preLockExistingActive.status === 'ACTIVE' &&
-      preLockExistingActive.draftRevision === env.draftRevision
-    ) {
-      return {
-        success: true,
-        publishedSnapshot: {
-          id: preLockExistingActive.id,
-          version: preLockExistingActive.version,
-          status: preLockExistingActive.status,
-          storageKey: preLockExistingActive.storageKey,
-        },
-        draftRevision: env.draftRevision,
-      };
     }
 
     const flagConfigs = await this.prisma.flagEnvironmentConfig.findMany({
@@ -1419,7 +1532,7 @@ export class FlagService {
 
     const checksum = createHash('sha256').update(body).digest('hex');
 
-    const OWNER_TOKEN = crypto.randomUUID();
+    const OWNER_TOKEN = randomUUID();
     const LOCK_KEY = `publish-lock:${envId}`;
     let lockAcquired = false;
     let lockResult = '';
@@ -1429,8 +1542,7 @@ export class FlagService {
       lockResult = (await this.redisService
         .getClient()
         .eval(LOCK_ACQUIRE_SCRIPT, 1, LOCK_KEY, OWNER_TOKEN, 300)) as string;
-      if (lockResult && lockResult === 'OK') {
-        await this.redisService.getClient().expire(LOCK_KEY, 300);
+      if (lockResult === 'OK') {
         lockAcquired = true;
       } else {
         retryCount++;
@@ -1450,45 +1562,44 @@ export class FlagService {
       };
     }
 
-    const existingActive = await this.prisma.publishedSnapshot.findFirst({
-      where: {
-        environmentId: env.id,
-        status: 'ACTIVE',
-      },
-      select: {
-        id: true,
-        version: true,
-        status: true,
-        draftRevision: true,
-        storageKey: true,
-      },
-    });
-    if (
-      existingActive &&
-      existingActive.status === 'ACTIVE' &&
-      existingActive.draftRevision === env.draftRevision
-    ) {
+    let existingActive: Awaited<
+      ReturnType<typeof this.getActiveSnapshotIfCurrent>
+    >;
+
+    try {
+      existingActive = await this.getActiveSnapshotIfCurrent(
+        env.id,
+        env.draftRevision,
+      );
+    } catch (error) {
       await this.releasePublishLock(envId, OWNER_TOKEN);
+      throw error;
+    }
+
+    if (existingActive) {
+      await this.releasePublishLock(envId, OWNER_TOKEN);
+
       return {
         success: true,
-        publishedSnapshot: {
-          id: existingActive.id,
-          version: existingActive.version,
-          status: existingActive.status,
-          storageKey: existingActive.storageKey,
-        },
+        publishedSnapshot: existingActive,
         draftRevision: env.draftRevision,
       };
     }
 
-    const maxVersionRow = await this.prisma.publishedSnapshot.findFirst({
-      where: {
-        environmentId: env.id,
-      },
-      select: { version: true },
-      orderBy: { version: 'desc' },
-    });
-    const newVersion = (maxVersionRow?.version ?? 0) + 1;
+    let newVersion: number;
+
+    try {
+      const maxVersionRow = await this.prisma.publishedSnapshot.findFirst({
+        where: { environmentId: env.id },
+        select: { version: true },
+        orderBy: { version: 'desc' },
+      });
+
+      newVersion = (maxVersionRow?.version ?? 0) + 1;
+    } catch (error) {
+      await this.releasePublishLock(envId, OWNER_TOKEN);
+      throw error;
+    }
 
     const storageKey: string = `snapshots/${env.id}/${newVersion}.json`;
 
@@ -1534,12 +1645,20 @@ export class FlagService {
         createError instanceof Prisma.PrismaClientKnownRequestError &&
         createError.code === 'P2002'
       ) {
-        const freshMax = await this.prisma.publishedSnapshot.findFirst({
-          where: { environmentId: env.id },
-          select: { version: true },
-          orderBy: { version: 'desc' },
-        });
-        const freshVersion = (freshMax?.version ?? 0) + 1;
+        let freshVersion: number;
+
+        try {
+          const freshMax = await this.prisma.publishedSnapshot.findFirst({
+            where: { environmentId: env.id },
+            select: { version: true },
+            orderBy: { version: 'desc' },
+          });
+
+          freshVersion = (freshMax?.version ?? 0) + 1;
+        } catch (error) {
+          await this.releasePublishLock(envId, OWNER_TOKEN);
+          throw error;
+        }
         try {
           pendingSnapshot = await this.prisma.publishedSnapshot.create({
             data: {
@@ -1549,10 +1668,8 @@ export class FlagService {
               version: freshVersion,
               status: 'PENDING',
               storageKey: `snapshots/${env.id}/${freshVersion}.json`,
-              checksum: createHash('sha256')
-                .update(Buffer.from(JSON.stringify({ flags: [] })))
-                .digest('hex'),
-              sizeBytes: 0,
+              checksum,
+              sizeBytes: body.length,
               draftRevision: env.draftRevision,
               sourceVersion: undefined,
               comment: undefined,
@@ -1565,18 +1682,19 @@ export class FlagService {
             retryError.code === 'P2002'
           ) {
             await this.releasePublishLock(envId, OWNER_TOKEN);
-            const consistentStorageKey = pendingSnapshot!.storageKey;
+
             return {
               success: false,
               publishedSnapshot: {
                 id: '',
-                version: newVersion,
+                version: freshVersion,
                 status: 'FAILED',
-                storageKey: consistentStorageKey,
+                storageKey: `snapshots/${env.id}/${freshVersion}.json`,
               },
               draftRevision: env.draftRevision,
             };
           } else {
+            await this.releasePublishLock(envId, OWNER_TOKEN);
             throw retryError;
           }
         }
@@ -1611,14 +1729,21 @@ export class FlagService {
     }
 
     if (uploadFailed) {
-      await this.prisma.publishedSnapshot.update({
-        where: { id: pendingSnapshot.id },
-        data: {
-          status: 'FAILED',
-          failureCode: 'R2_UPLOAD_FAILED',
-        },
-      });
-      await this.releasePublishLock(envId, OWNER_TOKEN);
+      try {
+        await this.prisma.publishedSnapshot.updateMany({
+          where: {
+            id: pendingSnapshot.id,
+            status: 'PENDING',
+          },
+          data: {
+            status: 'FAILED',
+            failureCode: 'R2_UPLOAD_FAILED',
+          },
+        });
+      } finally {
+        await this.releasePublishLock(envId, OWNER_TOKEN);
+      }
+
       return {
         success: false,
         publishedSnapshot: {
@@ -1631,82 +1756,115 @@ export class FlagService {
       };
     }
 
-    await this.prisma.$transaction(async (tx) => {
-      await tx.publishedSnapshot.updateMany({
-        where: {
-          environmentId: env.id,
-          status: 'ACTIVE',
-          NOT: { id: pendingSnapshot.id },
-        },
-        data: {
-          status: 'SUPERSEDED',
-          failureCode: undefined,
-        },
-      });
-
-      await tx.publishedSnapshot.update({
-        where: { id: pendingSnapshot.id },
-        data: {
-          status: 'ACTIVE',
-          activatedAt: new Date(),
-        },
-      });
-    });
-
-    let pointerUpdateResult: [number, number];
     try {
-      const client = this.redisService.getClient();
-      pointerUpdateResult = (await client.eval(
-        POINTER_WATERMARK_SCRIPT,
-        2,
-        `active-snapshot:${envId}`,
-        `active-snapshot-wm:${envId}`,
-        pendingSnapshot.storageKey,
-        pendingSnapshot.version,
-      )) as [number, number];
+      await this.prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`
+      SELECT 1
+      FROM "Environment"
+      WHERE id = ${env.id}
+      FOR UPDATE
+      `;
+        const currentEnvironment = await tx.environment.findUnique({
+          where: { id: env.id },
+          select: { draftRevision: true },
+        });
+
+        if (
+          !currentEnvironment ||
+          currentEnvironment.draftRevision !== pendingSnapshot.draftRevision
+        ) {
+          throw new ConflictException(
+            'Draft changed during publish. Please publish again.',
+          );
+        }
+        const currentActive = await tx.publishedSnapshot.findFirst({
+          where: {
+            environmentId: env.id,
+            status: 'ACTIVE',
+          },
+          select: {
+            version: true,
+          },
+        });
+
+        if (currentActive && currentActive.version >= pendingSnapshot.version) {
+          throw new Error(
+            `Stale publish: cannot activate version ${pendingSnapshot.version}; current ACTIVE is v${currentActive.version}`,
+          );
+        }
+
+        await tx.publishedSnapshot.updateMany({
+          where: {
+            environmentId: env.id,
+            status: 'ACTIVE',
+            NOT: { id: pendingSnapshot.id },
+          },
+          data: {
+            status: 'SUPERSEDED',
+            failureCode: undefined,
+          },
+        });
+
+        await tx.publishedSnapshot.update({
+          where: { id: pendingSnapshot.id },
+          data: {
+            status: 'ACTIVE',
+            activatedAt: new Date(),
+          },
+        });
+
+        const pointerUpdateResult = await this.redisService
+          .getClient()
+          .eval(
+            POINTER_WATERMARK_SCRIPT,
+            2,
+            `active-snapshot:${env.id}`,
+            `active-snapshot-wm:${env.id}`,
+            pendingSnapshot.version,
+            pendingSnapshot.storageKey,
+          );
+
+        if (
+          !Array.isArray(pointerUpdateResult) ||
+          pointerUpdateResult.length !== 2 ||
+          Number(pointerUpdateResult[0]) !== 0
+        ) {
+          throw new Error('Redis pointer synchronization failed');
+        }
+
+        this.logger.info({
+          envId,
+          version: pendingSnapshot.version,
+          pointerUpdateResult,
+        });
+      });
     } catch (error) {
-      this.logger.error(
-        { err: error, envId, storageKey: pendingSnapshot.storageKey },
-        'Redis pointer update failed',
-      );
+      try {
+        await this.prisma.publishedSnapshot.updateMany({
+          where: {
+            id: pendingSnapshot.id,
+            status: 'PENDING',
+          },
+          data: {
+            status: 'FAILED',
+            failureCode:
+              error instanceof ConflictException
+                ? 'DRAFT_CHANGED'
+                : 'ACTIVATION_FAILED',
+          },
+        });
+      } catch (updateError) {
+        this.logger.error(
+          {
+            err: updateError,
+            snapshotId: pendingSnapshot.id,
+          },
+          'Failed to mark pending snapshot as FAILED after activation error',
+        );
+      }
 
       await this.releasePublishLock(envId, OWNER_TOKEN);
-
-      return {
-        success: false,
-        publishedSnapshot: {
-          id: pendingSnapshot.id,
-          version: pendingSnapshot.version,
-          status: 'FAILED',
-          storageKey: pendingSnapshot.storageKey,
-        },
-        draftRevision: env.draftRevision,
-      };
-    }
-    this.logger.info({
-      pointerUpdateResult,
-      envId,
-      version: pendingSnapshot.version,
-    });
-    if (
-      !Array.isArray(pointerUpdateResult) ||
-      pointerUpdateResult.length !== 2 ||
-      !Number.isInteger(pointerUpdateResult[0]) ||
-      !Number.isInteger(pointerUpdateResult[1]) ||
-      pointerUpdateResult[0] !== 0
-    ) {
-      await this.releasePublishLock(envId, OWNER_TOKEN);
-
-      return {
-        success: false,
-        publishedSnapshot: {
-          id: pendingSnapshot.id,
-          version: pendingSnapshot.version,
-          status: 'FAILED',
-          storageKey: pendingSnapshot.storageKey,
-        },
-        draftRevision: env.draftRevision,
-      };
+      throw error;
     }
     try {
       await this.r2.putObject(

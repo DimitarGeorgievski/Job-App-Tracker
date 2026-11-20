@@ -161,52 +161,15 @@ describe('EvaluatorService', () => {
         r2Service.getObject.mockRejectedValue(new Error('Object not found'));
       });
 
-      it('recovers from R2 manifest when Redis key is missing', async () => {
-        // First call: retrieve manifest from R2
-        r2Service.getObject.mockResolvedValueOnce({
-          body: Buffer.from(JSON.stringify({ storageKey: STORAGE_KEY })),
-          checksum: 'abc123',
-        });
-        // Second call: retrieve snapshot using recovered storageKey
-        r2Service.getObject.mockResolvedValueOnce({
-          body: Buffer.from(JSON.stringify(mkSnapshot)),
-          checksum: 'abc123',
-        });
-
-        const result = await service.evaluate(
-          'feature-a',
-          mkContext('US'),
-          ENV_ID,
-        );
-        expect(redisClient.set).toHaveBeenCalledWith(
-          `active-snapshot:${ENV_ID}`,
-          STORAGE_KEY,
-          'EX',
-          1800,
-        );
-        expect(redisClient.get).toHaveBeenCalledWith(
-          `active-snapshot:${ENV_ID}`,
-        );
-        expect(r2Service.getObject).toHaveBeenCalledWith(
-          `ACTIVE/${ENV_ID}/manifest.json`,
-        );
-        expect(r2Service.getObject).toHaveBeenCalledWith(STORAGE_KEY);
-        expect(result).toEqual(US_RESULT);
-      });
-
-      it('throws when manifest is not available', async () => {
-        redisClient.get.mockResolvedValue(null);
-        r2Service.getObject.mockRejectedValueOnce(
-          new Error('Manifest not found'),
-        );
+      it('throws when Redis active snapshot pointer is missing', async () => {
         await expect(
           service.evaluate('feature-a', mkContext('US'), ENV_ID),
         ).rejects.toThrow(
           `Active snapshot not found for environment: ${ENV_ID}`,
         );
-        expect(r2Service.getObject).toHaveBeenCalledWith(
-          `ACTIVE/${ENV_ID}/manifest.json`,
-        );
+
+        expect(r2Service.getObject).not.toHaveBeenCalled();
+        expect(redisClient.set).not.toHaveBeenCalled();
       });
     });
     describe('Redis get error', () => {
