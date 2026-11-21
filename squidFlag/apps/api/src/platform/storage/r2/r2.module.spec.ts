@@ -14,6 +14,7 @@ describe('R2Module', () => {
       REDIS_URL: 'redis://localhost:6379',
       R2_ENDPOINT: 'https://example.r2.cloudflarestorage.com',
       R2_BUCKET: 'squidflag',
+      SDK_KEY_PEPPER: 'test-sdk-key-pepper-that-is-at-least-32-chars',
       R2_ACCESS_KEY_ID: 'test-access-key',
       R2_SECRET_ACCESS_KEY: 'test-secret-key',
       JWT_SECRET: 'test-secret-at-least-32-characters-long',

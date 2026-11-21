@@ -8,6 +8,7 @@ const baseEnv: AppEnv = {
   APP_ROLE: 'evaluator',
   HOST: '127.0.0.1',
   PORT: 4000,
+  SDK_KEY_PEPPER: 'SomeRandomThirtyTwoCharactersKey',
   LOG_LEVEL: 'debug',
   REDIS_URL: 'redis://127.0.0.1:6380',
   CORS_ORIGINS: [],

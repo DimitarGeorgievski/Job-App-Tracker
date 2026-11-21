@@ -11,6 +11,7 @@ const validEnv = () =>
     REDIS_URL: 'redis://localhost:6379',
     R2_ENDPOINT: 'https://example.r2.cloudflarestorage.com',
     R2_BUCKET: 'squidflag',
+    SDK_KEY_PEPPER: 'test-sdk-key-pepper-that-is-at-least-32-chars',
     R2_ACCESS_KEY_ID: 'test-access-key',
     R2_SECRET_ACCESS_KEY: 'test-secret-key',
     JWT_SECRET: 'test-secret-at-least-32-characters-long',
@@ -72,6 +73,7 @@ describe('R2Service', () => {
   it('fails explicitly when R2 credentials are missing', async () => {
     const env = parseEnv({
       APP_ROLE: 'all',
+      SDK_KEY_PEPPER: 'test-sdk-key-pepper-that-is-at-least-32-chars',
       DATABASE_URL: 'postgresql://user:password@localhost:5432/squidflag',
       CORS_ORIGINS: 'http://localhost:3000',
       REDIS_URL: 'redis://localhost:6379',
@@ -86,6 +88,7 @@ describe('R2Service', () => {
   it('fails explicitly when the bucket is missing', async () => {
     const env = parseEnv({
       APP_ROLE: 'all',
+      SDK_KEY_PEPPER: 'test-sdk-key-pepper-that-is-at-least-32-chars',
       DATABASE_URL: 'postgresql://user:password@localhost:5432/squidflag',
       CORS_ORIGINS: 'http://localhost:3000',
       REDIS_URL: 'redis://localhost:6379',

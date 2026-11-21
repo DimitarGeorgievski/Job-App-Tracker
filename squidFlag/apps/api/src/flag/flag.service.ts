@@ -13,7 +13,7 @@ import {
   EnvironmentSnapshotPayload,
 } from './dto/snapshot-payload.dto';
 import { randomUUID, createHash } from 'node:crypto';
-import { conditionSchema } from '@squidflag/contracts';
+import { conditionSchema, type Condition } from '@squidflag/contracts';
 import { _CreateFlagDto, CreateFlagDto } from './dto/create-flag.dto';
 import { z } from 'zod';
 import { PublishedSnapshotStatus, Prisma } from 'generated/prisma/client';
@@ -322,7 +322,7 @@ export class FlagService {
       },
       include: {
         flag: true,
-        rules: {
+        flagRules: {
           orderBy: {
             priority: 'asc',
           },
@@ -375,7 +375,7 @@ export class FlagService {
         flagId: flag.id,
       },
       include: {
-        rules: {
+        flagRules: {
           orderBy: {
             priority: 'asc',
           },
@@ -388,7 +388,7 @@ export class FlagService {
     return {
       flag,
       config,
-      rules: config.rules.map((rule) => ({
+      rules: config.flagRules.map((rule) => ({
         id: rule.id,
         priority: rule.priority,
         conditions: rule.conditions,
@@ -494,7 +494,7 @@ export class FlagService {
               where: { id: config.id },
               data: configData,
               include: {
-                rules: {
+                flagRules: {
                   orderBy: { priority: 'asc' },
                 },
               },
@@ -502,7 +502,7 @@ export class FlagService {
           : await tx.flagEnvironmentConfig.findUniqueOrThrow({
               where: { id: config.id },
               include: {
-                rules: {
+                flagRules: {
                   orderBy: { priority: 'asc' },
                 },
               },
@@ -1205,7 +1205,12 @@ export class FlagService {
           environmentId: envId,
           flagId: flag.id,
         },
-        select: { id: true, enabled: true, defaultValue: true, rules: true },
+        select: {
+          id: true,
+          enabled: true,
+          defaultValue: true,
+          flagRules: true,
+        },
       });
 
       if (!config) {
@@ -1480,7 +1485,7 @@ export class FlagService {
       },
       include: {
         flag: true,
-        rules: {
+        flagRules: {
           orderBy: {
             priority: 'asc',
           },
@@ -1490,30 +1495,10 @@ export class FlagService {
 
     const snapshotFlags = flagConfigs.map((config) => {
       const flag = config.flag;
-      const rules = config.rules.map((rule) => ({
+      const rules = config.flagRules.map((rule) => ({
         id: rule.id,
         priority: rule.priority,
-        conditions: rule.conditions as Array<{
-          attribute: string;
-          operator:
-            | 'equals'
-            | 'notEquals'
-            | 'in'
-            | 'notIn'
-            | 'startsWith'
-            | 'endsWith'
-            | 'contains'
-            | 'gt'
-            | 'gte'
-            | 'lt'
-            | 'lte'
-            | 'exists'
-            | 'versionEquals'
-            | 'versionGt'
-            | 'versionLt'
-            | 'versionLte';
-          value: unknown;
-        }>,
+        conditions: rule.conditions as Condition[],
         result: rule.result,
       }));
       return {

@@ -27,6 +27,7 @@ const baseEnvSchema = z.object({
   R2_SECRET_ACCESS_KEY: z.string().min(1).optional(),
   DATABASE_URL: z.string().trim().min(1).optional(),
   CORS_ORIGINS: z.string().optional(),
+  SDK_KEY_PEPPER: z.string().min(32),
   JWT_SECRET: z.string().min(32).optional(),
 });
 const databaseUrlSchema = z

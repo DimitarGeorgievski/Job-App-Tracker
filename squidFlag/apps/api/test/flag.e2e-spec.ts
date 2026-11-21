@@ -1309,7 +1309,7 @@ describe('FlagController (e2e)', () => {
       expect(env.draftRevision).toBe(revisionBeforeDiscard + 1);
       const config = await prisma.flagEnvironmentConfig.findFirst({
         where: { flagId: flagUuid },
-        include: { rules: true },
+        include: { flagRules: true },
       });
       expect(config).toBeDefined();
     });

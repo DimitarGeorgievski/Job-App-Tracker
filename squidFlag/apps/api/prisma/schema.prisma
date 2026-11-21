@@ -60,6 +60,7 @@ model Organization {
   projects    Project[]
   memberships Membership[]
   auditLogs   AuditLog[]
+  sdkKeys     SdkKey[]
 
   @@map("Organization")
 }
@@ -91,6 +92,7 @@ model Project {
   organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   environments   Environment[]
   flags          FeatureFlag[]
+  sdkKeys        SdkKey[]
 
   @@unique([organizationId, slug])
   @@unique([organizationId, id])
@@ -107,7 +109,6 @@ model AuditLog {
   targetId       String?      @db.Uuid
   metadata       Json
   createdAt      DateTime     @default(now()) @db.Timestamptz(3)
-  requestId      String?
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
 
   @@index([organizationId, createdAt(sort: Desc), id(sort: Desc)])
@@ -124,9 +125,9 @@ model Environment {
   createdAt          DateTime                @default(now()) @db.Timestamptz(3)
   updatedAt          DateTime                @updatedAt @db.Timestamptz(3)
   archivedAt         DateTime?               @db.Timestamptz(3)
+  sdkKeys            SdkKey[]
   project            Project                 @relation(fields: [organizationId, projectId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
   flagConfigs        FlagEnvironmentConfig[]
-  sdkKeys            SdkKey[]
   publishedSnapshots PublishedSnapshot[]
 
   @@unique([projectId, key])
@@ -160,13 +161,13 @@ model FlagEnvironmentConfig {
   projectId      String      @db.Uuid
   environmentId  String      @db.Uuid
   flagId         String      @db.Uuid
+  flagRules      FlagRule[]
   enabled        Boolean     @default(false)
   defaultValue   Boolean
   createdAt      DateTime    @default(now()) @db.Timestamptz(3)
   updatedAt      DateTime    @updatedAt @db.Timestamptz(3)
   environment    Environment @relation(fields: [organizationId, projectId, environmentId], references: [organizationId, projectId, id], onDelete: Restrict, onUpdate: Restrict)
   flag           FeatureFlag @relation(fields: [organizationId, projectId, flagId], references: [organizationId, projectId, id], onDelete: Restrict, onUpdate: Restrict)
-  rules          FlagRule[]
 
   @@unique([environmentId, flagId])
   @@unique([organizationId, id])
@@ -189,21 +190,22 @@ model FlagRule {
 }
 
 model SdkKey {
-  id              String      @id @default(uuid(7)) @db.Uuid
-  organizationId  String      @db.Uuid
-  environmentId   String      @db.Uuid
-  keyHash         String      @unique
-  type            SdkKeyType
-  label           String
-  prefix          String
-  last4           String
-  createdByUserId String      @db.Uuid
-  createdAt       DateTime    @default(now()) @db.Timestamptz(3)
-  expiresAt       DateTime?   @db.Timestamptz(3)
-  revokedAt       DateTime?   @db.Timestamptz(3)
-  lastUsedAt      DateTime?   @db.Timestamptz(3)
-  environment     Environment @relation(fields: [organizationId, environmentId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
-  createdBy       User        @relation(fields: [createdByUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  id              String         @id @default(uuid(7)) @db.Uuid
+  keyId           String         @unique
+  organizationId  String         @db.Uuid
+  projectId       String?        @db.Uuid
+  environmentId   String?        @db.Uuid
+  secretHash      String
+  version         Int            @default(1)
+  revokedAt       DateTime?      @db.Timestamptz(3)
+  createdAt       DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime       @updatedAt @db.Timestamptz(3)
+  createdByUserId String         @db.Uuid
+  outboxEvents    SdkKeyOutbox[]
+  organization    Organization   @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  project         Project?       @relation(fields: [organizationId, projectId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict, map: "SdkKeyProject")
+  environment     Environment?   @relation(fields: [organizationId, projectId, environmentId], references: [organizationId, projectId, id], onDelete: Restrict, onUpdate: Restrict, map: "SdkKeyEnvironment")
+  createdBy       User           @relation(fields: [createdByUserId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "SdkKeyCreatedBy")
 
   @@map("SdkKey")
 }
@@ -249,4 +251,23 @@ model RefreshToken {
   @@index([familyId])
   @@index([expiresAt, id])
   @@map("RefreshToken")
+}
+
+model SdkKeyOutbox {
+  id           String    @id @default(uuid(7)) @db.Uuid
+  keyId        String    @db.Uuid
+  event        String
+  payload      Json
+  status       String
+  attempts     Int       @default(0)
+  maxAttempts  Int       @default(3)
+  version      Int       @default(1)
+  createdAt    DateTime  @default(now()) @db.Timestamptz(3)
+  reconciledAt DateTime? @db.Timestamptz(3)
+
+  sdkKey SdkKey @relation(fields: [keyId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([keyId, version])
+  @@index([status, createdAt])
+  @@map("SdkKeyOutbox")
 }

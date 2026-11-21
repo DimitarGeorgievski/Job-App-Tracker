@@ -59,7 +59,7 @@ describe('PostgreSQL runtime privileges', () => {
 
     await expectPermissionDenied(
       app,
-      'UPDATE "SdkKey" SET "keyHash" = \'forbidden\' WHERE false',
+      'UPDATE "SdkKey" SET "secretHash" = \'forbidden\' WHERE false',
     );
   });
   it('restricts PublishedSnapshot updates to approved columns', async () => {

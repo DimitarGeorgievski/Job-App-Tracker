@@ -7,6 +7,7 @@ describe('EvaluatorAppModule', () => {
   it('boots without registering Prisma dependencies', async () => {
     const config = parseEnv({
       APP_ROLE: 'evaluator',
+      SDK_KEY_PEPPER: 'test-sdk-key-pepper-that-is-at-least-32-chars',
       REDIS_URL: 'redis://localhost:6379',
       R2_ENDPOINT: 'https://example.r2.cloudflarestorage.com',
       R2_BUCKET: 'squidflag-test',
@@ -23,6 +24,7 @@ describe('EvaluatorAppModule', () => {
     expect(() =>
       parseEnv({
         APP_ROLE: 'evaluator',
+        SDK_KEY_PEPPER: 'test-sdk-key-pepper-that-is-at-least-32-chars',
         REDIS_URL: 'redis://localhost:6379',
         DATABASE_URL: 'postgresql://user:password@localhost:5432/squidflag',
       }),

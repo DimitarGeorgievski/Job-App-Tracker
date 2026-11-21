@@ -1,4 +1,9 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  Inject,
+  Injectable,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { RedisService } from '../platform/redis/redis.service';
 import { R2Service } from '../platform/storage/r2/r2.service';
 import {
@@ -9,6 +14,9 @@ import {
 } from '@squidflag/contracts';
 import { evaluate } from '@squidflag/flag-engine';
 import { MetricsService } from '../platform/metrics/metrics.service';
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { APP_ENV } from 'src/platform/config/app-env.token';
+import { AppEnv } from 'src/platform/config/env.schema';
 
 @Injectable()
 export class EvaluatorService {
@@ -16,6 +24,7 @@ export class EvaluatorService {
     private readonly redisService: RedisService,
     private readonly r2Service: R2Service,
     private readonly metricsService: MetricsService,
+    @Inject(APP_ENV) private readonly env: AppEnv,
   ) {}
 
   private async getActiveSnapshotKey(envId: string): Promise<string | null> {
@@ -24,6 +33,64 @@ export class EvaluatorService {
       .get(`active-snapshot:${envId}`);
 
     return key ?? null;
+  }
+  async resolveSdkKey(
+    keyId: string,
+    secret: string,
+    envId: string,
+  ): Promise<boolean> {
+    const redis = this.redisService.getClient();
+
+    if (redis.status !== 'ready') {
+      throw new ServiceUnavailableException(
+        'SDK key resolution is temporarily unavailable',
+      );
+    }
+
+    const storedSecretHash = await redis.hget(`sdk-key:${keyId}`, 'secretHash');
+    if (!storedSecretHash) {
+      return false;
+    }
+
+    const computedHash = createHmac('sha256', this.env.SDK_KEY_PEPPER)
+      .update(secret)
+      .digest();
+
+    if (!/^[0-9a-f]{64}$/i.test(storedSecretHash)) {
+      return false;
+    }
+
+    const storedHashBuffer = Buffer.from(storedSecretHash, 'hex');
+
+    if (
+      storedHashBuffer.length !== computedHash.length ||
+      !timingSafeEqual(computedHash, storedHashBuffer)
+    ) {
+      return false;
+    }
+
+    const storedProjId = await redis.hget(`sdk-key:${keyId}`, 'projectId');
+    const storedEnvId = await redis.hget(`sdk-key:${keyId}`, 'environmentId');
+
+    if (!storedProjId && !storedEnvId) {
+      return true;
+    }
+
+    if (storedProjId && storedEnvId) {
+      if (storedEnvId !== envId) {
+        return false;
+      }
+      return true;
+    }
+
+    if (storedEnvId && storedProjId) {
+      if (storedEnvId !== envId) {
+        return false;
+      }
+      return true;
+    }
+
+    return false;
   }
 
   async evaluate(

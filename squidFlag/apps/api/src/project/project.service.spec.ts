@@ -41,7 +41,6 @@ describe('ProjectService — createProject', () => {
       id: 'audit-1',
       organizationId,
       actorUserId,
-      requestId: 'test-123',
       createdAt: new Date(),
       actorLabel: actorUserId,
       action: 'project.created',

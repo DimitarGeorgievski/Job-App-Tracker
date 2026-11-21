@@ -2,10 +2,13 @@ import { describe, expect, it } from '@jest/globals';
 import { parseEnv } from './env.schema';
 
 const testEnv = {
-  REDIS_URL: 'redis://localhost:6379',
+  NODE_ENV: 'test',
+  APP_ROLE: 'all',
+  REDIS_URL: 'redis://localhost:6380',
   DATABASE_URL: 'postgresql://user:password@localhost:5432/squidflag',
   CORS_ORIGINS: 'http://localhost:3000',
-  JWT_SECRET: 'test-secret-at-least-32-characters-long',
+  JWT_SECRET: 'test-jwt-secret-that-is-at-least-32-characters',
+  SDK_KEY_PEPPER: 'test-sdk-key-pepper-that-is-at-least-32-chars',
 };
 describe('parseEnv', () => {
   it('defaults APP_ROLE to all', () => {

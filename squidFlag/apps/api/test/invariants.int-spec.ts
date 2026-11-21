@@ -147,7 +147,7 @@ describe('Database invariants (hand-written objects preserved)', () => {
       table: 'PublishedSnapshot',
       name: 'PublishedSnapshot_sourceVersion_lt_version_check',
     },
-    { table: 'SdkKey', name: 'SdkKey_last4_length4_check' },
+    { table: 'SdkKey', name: 'SdkKey_scope_check' },
   ];
   for (const chk of expectedChecks) {
     it(`has CHECK constraint ${chk.name} on ${chk.table}`, async () => {
@@ -169,7 +169,7 @@ describe('Database invariants (hand-written objects preserved)', () => {
       table: 'PublishedSnapshot',
       columns: ['status', 'activatedAt', 'failureCode'],
     },
-    { table: 'SdkKey', columns: ['revokedAt', 'lastUsedAt'] },
+    { table: 'SdkKey', columns: ['revokedAt'] },
     { table: 'AuditLog', columns: [], noUpdate: true },
   ];
   for (const p of appPrivileges) {

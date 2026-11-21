@@ -15,6 +15,7 @@ import { EvaluatorService } from 'src/evaluator/evaluator.service';
 import { type RedisService } from 'src/platform/redis/redis.service';
 import { type R2Service } from 'src/platform/storage/r2/r2.service';
 import { MetricsService } from 'src/platform/metrics/metrics.service';
+import { type AppEnv } from 'src/platform/config/env.schema';
 
 const ENV_ID = '01934f2a-7b3c-7abc-8def-0123456789ab';
 const STORAGE_KEY = `snapshots/${ENV_ID}/1.json`;
@@ -44,7 +45,9 @@ const mkSnapshot: Snapshot = {
     },
   },
 };
-
+const mockEnv = {
+  SDK_KEY_PEPPER: 'a'.repeat(32),
+} as AppEnv;
 function mkContext(country?: string): EvaluationContext {
   return country ? { country } : {};
 }
@@ -92,6 +95,7 @@ describe('EvaluatorService', () => {
       redisService,
       r2Service as unknown as R2Service,
       metricsService,
+      mockEnv,
     );
   });
 

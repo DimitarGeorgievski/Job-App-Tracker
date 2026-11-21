@@ -5,6 +5,7 @@ export const e2eConfig = {
   DATABASE_URL: process.env.E2E_DATABASE_URL,
   JWT_SECRET: 'test-only-secret-that-is-at-least-32-characters-long',
   CORS_ORIGINS: 'http://localhost:4001',
+  SDK_KEY_PEPPER: 'test-sdk-key-pepper-that-is-at-least-32-chars',
   APP_DATABASE_URL: process.env.APP_DATABASE_URL,
   WORKER_DATABASE_URL: process.env.WORKER_DATABASE_URL,
 };
