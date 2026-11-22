@@ -194,7 +194,7 @@ function makeService() {
   };
 
   return {
-    service: new SdkKeyService(prismaMock, redisMock, mockEnv),
+    service: new SdkKeyService(prismaMock, mockEnv),
     prismaMock,
     redisMock,
     redisClient,
@@ -271,13 +271,7 @@ describe('SdkKeyService integration-style tests', () => {
       expect(payload.secretHash).toBe(
         createHmac('sha256', PEPPER).update(result.secret).digest('hex'),
       );
-      expect(context.redisClient.hset.mock.calls).toContainEqual([
-        `sdk-key:${result.keyId}`,
-        expect.objectContaining({
-          secretHash: payload.secretHash,
-          organizationId: ORG_ID,
-        }),
-      ]);
+      // Outbox worker handles Redis synchronization; no direct Redis write expected
     });
 
     it('creates a project-scoped key when a project is provided without an environment', async () => {
@@ -445,7 +439,10 @@ describe('SdkKeyService integration-style tests', () => {
       const updateCall = context.transactionClient.sdkKey.update.mock.calls[0];
       expect(updateCall?.[0]).toEqual(
         expect.objectContaining({
-          where: expect.objectContaining({ id: 'old-internal-id' }),
+          where: {
+            id: 'old-internal-id',
+            version: 1, // version-based optimistic concurrency
+          },
           data: expect.objectContaining({ revokedAt: expect.any(Date) }),
         }),
       );
@@ -460,32 +457,47 @@ describe('SdkKeyService integration-style tests', () => {
           version: 2,
         }),
       );
-      expect(context.redisClient.sadd.mock.calls).toContainEqual([
-        'sdk-key-revoked',
-        'sk_old',
-      ]);
+      // Outbox worker handles Redis synchronization; no direct Redis write expected
     });
 
-    it('writes the new key hash to Redis and revokes the old key in Redis', async () => {
-      const result = await service.rotateKey('sk_old', USER_ID);
+    it('creates REVOKE and ACTIVATE outbox events for the rotation', async () => {
+      await service.rotateKey('sk_old', USER_ID);
 
-      expect(context.redisClient.hset.mock.calls).toContainEqual([
-        `sdk-key:${result.newKeyId}`,
+      expect(
+        context.transactionClient.sdkKeyOutbox.create,
+      ).toHaveBeenCalledTimes(2);
+
+      const events =
+        context.transactionClient.sdkKeyOutbox.create.mock.calls.map(
+          ([call]) => ({
+            event: call.data.event,
+            payload: JSON.parse(String(call.data.payload)) as Record<
+              string,
+              unknown
+            >,
+          }),
+        );
+
+      expect(events[0]?.event).toBe('REVOKE');
+      expect(events[0]?.payload).toEqual(
         expect.objectContaining({
-          secretHash: createHmac('sha256', PEPPER)
-            .update(result.newSecret)
-            .digest('hex'),
+          event: 'REVOKE',
+          oldKeyId: 'sk_old',
           organizationId: ORG_ID,
         }),
-      ]);
-      expect(context.redisClient.sadd.mock.calls).toContainEqual([
-        'sdk-key-revoked',
-        'sk_old',
-      ]);
-      expect(context.redisClient.sadd.mock.calls).not.toContainEqual([
-        'sdk-key-revoked',
-        result.newKeyId,
-      ]);
+      );
+
+      expect(events[1]?.event).toBe('ACTIVATE');
+      expect(events[1]?.payload).toEqual(
+        expect.objectContaining({
+          event: 'ACTIVATE',
+          organizationId: ORG_ID,
+          newVersion: 2,
+        }),
+      );
+      expect(events[1]?.payload.newKeyId).toMatch(/^sk_[0-9a-f]{32}$/);
+      expect(events[1]?.payload.newSecretHash).toMatch(/^[0-9a-f]{64}$/);
+      // Outbox worker handles Redis synchronization; no direct Redis write expected
     });
 
     it('throws NotFoundException when the key does not exist', async () => {
@@ -518,7 +530,7 @@ describe('SdkKeyService integration-style tests', () => {
         }),
       );
 
-      const result = await service.revokeKey('sk_revoke', USER_ID);
+      const result = await service.revokeKey('sk_revoke');
 
       expect(result).toEqual({ success: true });
       expect(context.prismaMock.$transaction.mock.calls).toHaveLength(1);
@@ -542,10 +554,6 @@ describe('SdkKeyService integration-style tests', () => {
           }),
         }),
       );
-      expect(context.redisClient.sadd.mock.calls).toContainEqual([
-        'sdk-key-revoked',
-        'sk_revoke',
-      ]);
     });
 
     it('returns success false when the key is already revoked', async () => {
@@ -553,9 +561,9 @@ describe('SdkKeyService integration-style tests', () => {
         makeKey({ revokedAt: new Date() }),
       );
 
-      await expect(
-        service.revokeKey('sk_already_revoked', USER_ID),
-      ).resolves.toEqual({ success: false });
+      await expect(service.revokeKey('sk_already_revoked')).resolves.toEqual({
+        success: false,
+      });
       expect(context.prismaMock.$transaction.mock.calls).toHaveLength(0);
       expect(context.redisClient.sadd.mock.calls).toHaveLength(0);
     });
@@ -563,7 +571,7 @@ describe('SdkKeyService integration-style tests', () => {
     it('returns success false when the key does not exist', async () => {
       context.prismaMock.sdkKey.findUnique.mockResolvedValueOnce(null);
 
-      await expect(service.revokeKey('sk_missing', USER_ID)).resolves.toEqual({
+      await expect(service.revokeKey('sk_missing')).resolves.toEqual({
         success: false,
       });
       expect(context.prismaMock.$transaction.mock.calls).toHaveLength(0);
@@ -577,7 +585,7 @@ describe('SdkKeyService integration-style tests', () => {
         new Error('Redis unavailable'),
       );
 
-      const result = await service.revokeKey('sk_redis_failure', USER_ID);
+      const result = await service.revokeKey('sk_redis_failure');
 
       expect(result).toEqual({ success: true });
       expect(

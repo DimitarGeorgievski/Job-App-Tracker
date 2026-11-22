@@ -28,7 +28,6 @@ export class SdkKeyGuard implements CanActivate {
 
     if (!keyId) return true;
 
-    // 1. Check user is a member of the key's organization
     const membership = await this.prisma.membership.findUnique({
       where: {
         organizationId_userId: {

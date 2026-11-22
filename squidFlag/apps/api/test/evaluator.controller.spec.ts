@@ -19,6 +19,7 @@ import {
   evaluationResultSchema,
 } from '@squidflag/contracts';
 import { EvaluatorService } from 'src/evaluator/evaluator.service';
+import { RedisService } from 'src/platform/redis/redis.service';
 
 describe('EvaluatorController', () => {
   let app: NestFastifyApplication;
@@ -62,6 +63,11 @@ describe('EvaluatorController', () => {
     })
       .overrideProvider(EvaluatorService)
       .useValue(evaluatorService)
+      .overrideProvider(RedisService)
+      .useValue({
+        isHealthy: jest.fn<() => Promise<boolean>>().mockResolvedValue(true),
+        getClient: jest.fn(),
+      })
       .compile();
     jest.clearAllMocks();
     app = moduleRef.createNestApplication<NestFastifyApplication>(

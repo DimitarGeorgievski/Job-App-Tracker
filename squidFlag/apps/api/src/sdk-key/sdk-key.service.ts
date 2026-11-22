@@ -1,15 +1,14 @@
-import { Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../platform/database/prisma.service';
-import { RedisService } from '../platform/redis/redis.service';
 import { createHmac, randomBytes, randomUUID } from 'crypto';
 import { AppEnv } from 'src/platform/config/env.schema';
+import { Inject } from '@nestjs/common';
 import { APP_ENV } from 'src/platform/config/app-env.token';
 
 @Injectable()
 export class SdkKeyService {
   constructor(
     private readonly prisma: PrismaService,
-    private readonly redisService: RedisService,
     @Inject(APP_ENV) private readonly env: AppEnv,
   ) {}
 
@@ -67,19 +66,6 @@ export class SdkKeyService {
 
       return key;
     });
-
-    try {
-      const redis = this.redisService.getClient();
-      await redis.hset(`sdk-key:${keyId}`, {
-        secretHash,
-        version: '1',
-        organizationId,
-        projectId: projectId || '',
-        environmentId: environmentId || '',
-      });
-    } catch {
-      // outbox will reconcile
-    }
 
     return { keyId, secret, version: 1 };
   }
@@ -170,11 +156,84 @@ export class SdkKeyService {
     const newKeyId = 'sk_' + randomBytes(16).toString('hex');
     const newVersion = currentKey.version + 1;
 
-    const result = await this.prisma.$transaction(async (tx) => {
-      await tx.sdkKey.update({
-        where: { id: currentKey.id },
+    await this.prisma.$transaction(async (tx) => {
+      const updatedKey = await tx.sdkKey.update({
+        where: {
+          id: currentKey.id,
+          version: currentKey.version,
+        },
         data: { revokedAt: new Date(), version: currentKey.version },
       });
+
+      if (!updatedKey) {
+        const freshKey = await tx.sdkKey.findUnique({
+          where: { keyId },
+        });
+        if (!freshKey || freshKey.revokedAt !== null) {
+          throw new NotFoundException('Key is already revoked or not found');
+        }
+        const freshVersion = freshKey.version;
+        const freshNewVersion = freshVersion + 1;
+        const freshNewKeyId = 'sk_' + randomBytes(16).toString('hex');
+        const freshNewSecret = randomBytes(32).toString('hex');
+        const freshNewSecretHash = createHmac('sha256', this.env.SDK_KEY_PEPPER)
+          .update(freshNewSecret)
+          .digest('hex');
+
+        const freshNewKey = await tx.sdkKey.create({
+          data: {
+            id: randomUUID(),
+            organizationId: freshKey.organizationId,
+            keyId: freshNewKeyId,
+            projectId: freshKey.projectId,
+            environmentId: freshKey.environmentId,
+            secretHash: freshNewSecretHash,
+            version: freshNewVersion,
+            createdByUserId: actorUserId,
+          },
+        });
+
+        await tx.sdkKeyOutbox.create({
+          data: {
+            keyId: freshNewKey.id,
+            event: 'REVOKE' as const,
+            payload: JSON.stringify({
+              event: 'REVOKE',
+              oldKeyId: keyId,
+              organizationId: freshKey.organizationId,
+              projectId: freshKey.projectId,
+              environmentId: freshKey.environmentId,
+              version: freshVersion,
+            }),
+            status: 'PENDING',
+            attempts: 0,
+            maxAttempts: 3,
+            version: 1,
+          },
+        });
+
+        await tx.sdkKeyOutbox.create({
+          data: {
+            keyId: freshNewKey.id,
+            event: 'ACTIVATE' as const,
+            payload: JSON.stringify({
+              event: 'ACTIVATE',
+              newKeyId: freshNewKeyId,
+              organizationId: freshKey.organizationId,
+              projectId: freshKey.projectId,
+              environmentId: freshKey.environmentId,
+              newSecretHash: freshNewSecretHash,
+              newVersion: freshNewVersion,
+            }),
+            status: 'PENDING',
+            attempts: 0,
+            maxAttempts: 3,
+            version: 1,
+          },
+        });
+
+        return { newKey: freshNewKey, currentKey: freshKey };
+      }
 
       const newKey = await tx.sdkKey.create({
         data: {
@@ -231,27 +290,10 @@ export class SdkKeyService {
       return { newKey, currentKey };
     });
 
-    try {
-      const redis = this.redisService.getClient();
-      await redis.hset(`sdk-key:${newKeyId}`, {
-        secretHash: newSecretHash,
-        version: newVersion.toString(),
-        organizationId: result.newKey.organizationId,
-        projectId: result.newKey.projectId ?? '',
-        environmentId: result.newKey.environmentId ?? '',
-      });
-      await redis.sadd('sdk-key-revoked', keyId);
-    } catch {
-      // outbox will reconcile
-    }
-
     return { newKeyId, newSecret, newVersion };
   }
 
-  async revokeKey(
-    keyId: string,
-    _actorUserId: string,
-  ): Promise<{ success: boolean }> {
+  async revokeKey(keyId: string): Promise<{ success: boolean }> {
     const key = await this.prisma.sdkKey.findUnique({
       where: { keyId },
     });
@@ -260,36 +302,42 @@ export class SdkKeyService {
       return { success: false };
     }
 
-    await this.prisma.$transaction(async (tx) => {
-      await tx.sdkKey.update({
-        where: { id: key.id },
-        data: { revokedAt: new Date() },
-      });
-
-      await tx.sdkKeyOutbox.create({
-        data: {
-          keyId: key.id,
-          event: 'REVOKE' as const,
-          payload: JSON.stringify({
-            event: 'REVOKE',
-            keyId: key.keyId,
-            organizationId: key.organizationId,
-            projectId: key.projectId,
-            environmentId: key.environmentId,
-          }),
-          status: 'PENDING',
-          attempts: 0,
-          maxAttempts: 3,
-          version: 1,
-        },
-      });
-    });
-
     try {
-      const redis = this.redisService.getClient();
-      await redis.sadd('sdk-key-revoked', keyId);
+      await this.prisma.$transaction(async (tx) => {
+        // Use version-based optimistic concurrency: only update if version hasn't changed
+        const updatedKey = await tx.sdkKey.update({
+          where: {
+            id: key.id,
+            version: key.version, // fail fast if version changed (concurrent rotation/revocation)
+          },
+          data: { revokedAt: new Date() },
+        });
+
+        if (!updatedKey) {
+          // Another request already revoked/modified this key
+          return { success: false };
+        }
+
+        await tx.sdkKeyOutbox.create({
+          data: {
+            keyId: key.id,
+            event: 'REVOKE' as const,
+            payload: JSON.stringify({
+              event: 'REVOKE',
+              keyId: key.keyId,
+              organizationId: key.organizationId,
+              projectId: key.projectId,
+              environmentId: key.environmentId,
+            }),
+            status: 'PENDING',
+            attempts: 0,
+            maxAttempts: 3,
+            version: 1,
+          },
+        });
+      });
     } catch {
-      // outbox will reconcile
+      // Transaction failed due to concurrent modification; outbox will reconcile
     }
 
     return { success: true };
