@@ -9,7 +9,6 @@ import {
 import { Test } from '@nestjs/testing';
 import { parseEnv } from '../src/platform/config/env.schema';
 import { EvaluatorAppModule } from '../src/evaluator-app.module';
-import { e2eConfig } from './test-config';
 import {
   FastifyAdapter,
   type NestFastifyApplication,
@@ -47,7 +46,6 @@ describe('EvaluatorController', () => {
   };
   beforeEach(async () => {
     const config = parseEnv({
-      ...e2eConfig,
       NODE_ENV: 'test',
       APP_ROLE: 'evaluator',
       SDK_KEY_PEPPER: 'test-sdk-key-pepper-that-is-at-least-32-chars',
@@ -77,7 +75,7 @@ describe('EvaluatorController', () => {
   });
 
   afterEach(async () => {
-    await app.close();
+    if (app) await app.close();
   });
 
   it('should handle POST /v1/evaluate with valid body and envId', async () => {
