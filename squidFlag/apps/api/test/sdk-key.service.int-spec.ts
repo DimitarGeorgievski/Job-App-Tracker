@@ -104,6 +104,16 @@ const transactionClient = {
       ...data,
     })),
 
+    updateMany: typedMock<
+      [
+        {
+          where: Record<string, unknown>;
+          data: Record<string, unknown>;
+        },
+      ],
+      Promise<{ count: number }>
+    >(() => Promise.resolve({ count: 1 })),
+
     findUnique: typedMock<[], Promise<KeyRecord | null>>(() =>
       Promise.resolve(null),
     ),
@@ -256,10 +266,7 @@ describe('SdkKeyService integration-style tests', () => {
         }),
       );
 
-      const payload = JSON.parse(String(outboxCall.payload)) as Record<
-        string,
-        unknown
-      >;
+      const payload = outboxCall.payload as Record<string, unknown>;
       expect(payload).toEqual(
         expect.objectContaining({
           keyId: result.keyId,
@@ -271,7 +278,6 @@ describe('SdkKeyService integration-style tests', () => {
       expect(payload.secretHash).toBe(
         createHmac('sha256', PEPPER).update(result.secret).digest('hex'),
       );
-      // Outbox worker handles Redis synchronization; no direct Redis write expected
     });
 
     it('creates a project-scoped key when a project is provided without an environment', async () => {
@@ -426,9 +432,9 @@ describe('SdkKeyService integration-style tests', () => {
       expect(result.newKeyId).toMatch(/^sk_[0-9a-f]{32}$/);
       expect(result.newSecret).toMatch(/^[0-9a-f]{64}$/);
       expect(result.newVersion).toBe(2);
-      expect(context.transactionClient.sdkKey.update.mock.calls).toHaveLength(
-        1,
-      );
+      expect(
+        context.transactionClient.sdkKey.updateMany.mock.calls,
+      ).toHaveLength(1);
       expect(context.transactionClient.sdkKey.create.mock.calls).toHaveLength(
         1,
       );
@@ -436,16 +442,18 @@ describe('SdkKeyService integration-style tests', () => {
         context.transactionClient.sdkKeyOutbox.create.mock.calls,
       ).toHaveLength(2);
 
-      const updateCall = context.transactionClient.sdkKey.update.mock.calls[0];
-      expect(updateCall?.[0]).toEqual(
-        expect.objectContaining({
-          where: {
-            id: 'old-internal-id',
-            version: 1, // version-based optimistic concurrency
-          },
-          data: expect.objectContaining({ revokedAt: expect.any(Date) }),
-        }),
-      );
+      const updateCall =
+        context.transactionClient.sdkKey.updateMany.mock.calls[0];
+      expect(updateCall?.[0]).toEqual({
+        where: {
+          id: 'old-internal-id',
+          version: 1,
+          revokedAt: null,
+        },
+        data: {
+          revokedAt: expect.any(Date),
+        },
+      });
 
       const createCall = getCallData(context.transactionClient.sdkKey.create);
       expect(createCall).toEqual(
@@ -457,7 +465,6 @@ describe('SdkKeyService integration-style tests', () => {
           version: 2,
         }),
       );
-      // Outbox worker handles Redis synchronization; no direct Redis write expected
     });
 
     it('creates REVOKE and ACTIVATE outbox events for the rotation', async () => {
@@ -471,33 +478,29 @@ describe('SdkKeyService integration-style tests', () => {
         context.transactionClient.sdkKeyOutbox.create.mock.calls.map(
           ([call]) => ({
             event: call.data.event,
-            payload: JSON.parse(String(call.data.payload)) as Record<
-              string,
-              unknown
-            >,
+            payload: call.data.payload as Record<string, unknown>,
           }),
         );
 
       expect(events[0]?.event).toBe('REVOKE');
       expect(events[0]?.payload).toEqual(
         expect.objectContaining({
-          event: 'REVOKE',
-          oldKeyId: 'sk_old',
+          keyId: 'sk_old',
           organizationId: ORG_ID,
+          version: 1,
         }),
       );
 
       expect(events[1]?.event).toBe('ACTIVATE');
       expect(events[1]?.payload).toEqual(
         expect.objectContaining({
-          event: 'ACTIVATE',
           organizationId: ORG_ID,
           newVersion: 2,
         }),
       );
+
       expect(events[1]?.payload.newKeyId).toMatch(/^sk_[0-9a-f]{32}$/);
       expect(events[1]?.payload.newSecretHash).toMatch(/^[0-9a-f]{64}$/);
-      // Outbox worker handles Redis synchronization; no direct Redis write expected
     });
 
     it('throws NotFoundException when the key does not exist', async () => {
@@ -535,15 +538,20 @@ describe('SdkKeyService integration-style tests', () => {
       expect(result).toEqual({ success: true });
       expect(context.prismaMock.$transaction.mock.calls).toHaveLength(1);
       expect(
-        context.transactionClient.sdkKey.update.mock.calls[0]?.[0],
-      ).toEqual(
-        expect.objectContaining({
-          where: expect.objectContaining({ id: 'internal-to-revoke' }),
-          data: expect.objectContaining({
-            revokedAt: expect.any(Date),
-          }),
-        }),
-      );
+        context.transactionClient.sdkKey.updateMany.mock.calls,
+      ).toHaveLength(1);
+      expect(
+        context.transactionClient.sdkKey.updateMany.mock.calls[0]?.[0],
+      ).toEqual({
+        where: {
+          id: 'internal-to-revoke',
+          version: 1,
+          revokedAt: null,
+        },
+        data: {
+          revokedAt: expect.any(Date),
+        },
+      });
       expect(
         context.transactionClient.sdkKeyOutbox.create.mock.calls[0]?.[0],
       ).toEqual(

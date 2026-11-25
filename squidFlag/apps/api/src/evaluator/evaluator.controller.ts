@@ -6,6 +6,7 @@ import {
   HttpCode,
   HttpStatus,
   BadRequestException,
+  Headers,
 } from '@nestjs/common';
 import { EvaluatorService } from './evaluator.service';
 import {
@@ -22,6 +23,7 @@ export class EvaluatorController {
   async evaluate(
     @Body() body: unknown,
     @Query('envId') envId: string,
+    @Headers('authorization') authorization: string | undefined,
   ): Promise<EvaluationResult> {
     const parsedBody = evaluationRequestSchema.safeParse(body);
 
@@ -29,10 +31,11 @@ export class EvaluatorController {
       throw new BadRequestException(parsedBody.error.issues);
     }
 
-    return this.evaluatorService.evaluate(
+    return this.evaluatorService.evaluateAuthenticated(
       parsedBody.data.flagKey,
       parsedBody.data.context,
       envId,
+      authorization,
     );
   }
 }

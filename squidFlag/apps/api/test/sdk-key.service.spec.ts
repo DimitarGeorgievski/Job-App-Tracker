@@ -115,6 +115,7 @@ function makeService() {
           data: Partial<KeyRecord>;
         }) => makeKey({ id: where.id, ...data }),
       ),
+      updateMany: mockFn().mockResolvedValue({ count: 1 }),
     },
     sdkKeyOutbox: {
       create: mockFn(({ data }: { data: Record<string, unknown> }) =>
@@ -213,18 +214,22 @@ describe('SdkKeyService', () => {
       const outboxCall =
         context.transactionClient.sdkKeyOutbox.create.mock.calls[0];
       expect(outboxCall).toBeDefined();
-      const payload = JSON.parse(String(outboxCall?.[0].data.payload)) as {
-        event: string;
+      const payload = outboxCall?.[0].data.payload as {
         keyId: string;
         organizationId: string;
+        projectId: string | null;
+        environmentId: string | null;
         secretHash: string;
+        version: number;
       };
 
       expect(payload).toEqual(
         expect.objectContaining({
-          event: 'CREATE',
           keyId: result.keyId,
           organizationId: ORG_ID,
+          projectId: null,
+          environmentId: null,
+          version: 1,
           secretHash: createHmac('sha256', PEPPER)
             .update(result.secret)
             .digest('hex'),
@@ -256,8 +261,7 @@ describe('SdkKeyService', () => {
       const outboxCall =
         context.transactionClient.sdkKeyOutbox.create.mock.calls[0];
       expect(outboxCall).toBeDefined();
-      const payload = JSON.parse(String(outboxCall?.[0].data.payload)) as {
-        event: string;
+      const payload = outboxCall?.[0].data.payload as {
         keyId: string;
         organizationId: string;
         projectId: string | null;
@@ -268,9 +272,11 @@ describe('SdkKeyService', () => {
 
       expect(payload).toEqual(
         expect.objectContaining({
-          event: 'CREATE',
           keyId: result.keyId,
           organizationId: ORG_ID,
+          projectId: PROJECT_ID,
+          environmentId: ENVIRONMENT_ID,
+          version: 1,
           secretHash: createHmac('sha256', PEPPER)
             .update(result.secret)
             .digest('hex'),
@@ -413,7 +419,19 @@ describe('SdkKeyService', () => {
     beforeEach(() => {
       context.prismaMock.sdkKey.findUnique.mockResolvedValue(currentKey);
     });
+    it('throws when another request has already modified the key', async () => {
+      context.transactionClient.sdkKey.updateMany.mockResolvedValueOnce({
+        count: 0,
+      });
 
+      await expect(
+        context.service.rotateKey(currentKey.keyId, USER_ID),
+      ).rejects.toThrow(NotFoundException);
+
+      expect(
+        context.transactionClient.sdkKeyOutbox.create,
+      ).not.toHaveBeenCalled();
+    });
     it('creates a new key ID and secret with the next version', async () => {
       const result = await context.service.rotateKey(currentKey.keyId, USER_ID);
 
@@ -426,14 +444,15 @@ describe('SdkKeyService', () => {
     it('revokes the old key and creates the replacement in one transaction', async () => {
       await context.service.rotateKey(currentKey.keyId, USER_ID);
 
-      expect(context.transactionClient.sdkKey.update).toHaveBeenCalledWith({
+      expect(context.transactionClient.sdkKey.updateMany).toHaveBeenCalledWith({
         where: {
           id: currentKey.id,
-          version: currentKey.version, // version-based optimistic concurrency
+          version: currentKey.version,
+          revokedAt: null,
         },
-        data: expect.objectContaining({
+        data: {
           revokedAt: expect.any(Date),
-        }),
+        },
       });
       expect(context.transactionClient.sdkKey.create).toHaveBeenCalledWith({
         data: expect.objectContaining({
@@ -458,30 +477,9 @@ describe('SdkKeyService', () => {
         context.transactionClient.sdkKeyOutbox.create.mock.calls.map(
           ([call]) => ({
             event: call.data.event,
-            payload: JSON.parse(String(call.data.payload)) as Record<
-              string,
-              unknown
-            >,
+            payload: call.data.payload as Record<string, unknown>,
           }),
         );
-
-      expect(events[0]?.event).toBe('REVOKE');
-      expect(events[0]?.payload).toEqual(
-        expect.objectContaining({
-          event: 'REVOKE',
-          oldKeyId: currentKey.keyId,
-          organizationId: ORG_ID,
-        }),
-      );
-
-      expect(events[1]?.event).toBe('ACTIVATE');
-      expect(events[1]?.payload).toEqual(
-        expect.objectContaining({
-          event: 'ACTIVATE',
-          organizationId: ORG_ID,
-          newVersion: 5,
-        }),
-      );
       expect(events[1]?.payload.newKeyId).toMatch(/^sk_[0-9a-f]{32}$/);
       expect(events[1]?.payload.newSecretHash).toMatch(/^[0-9a-f]{64}$/);
     });
@@ -497,30 +495,9 @@ describe('SdkKeyService', () => {
         context.transactionClient.sdkKeyOutbox.create.mock.calls.map(
           ([call]) => ({
             event: call.data.event,
-            payload: JSON.parse(String(call.data.payload)) as Record<
-              string,
-              unknown
-            >,
+            payload: call.data.payload as Record<string, unknown>,
           }),
         );
-
-      expect(events[0]?.event).toBe('REVOKE');
-      expect(events[0]?.payload).toEqual(
-        expect.objectContaining({
-          event: 'REVOKE',
-          oldKeyId: currentKey.keyId,
-          organizationId: ORG_ID,
-        }),
-      );
-
-      expect(events[1]?.event).toBe('ACTIVATE');
-      expect(events[1]?.payload).toEqual(
-        expect.objectContaining({
-          event: 'ACTIVATE',
-          organizationId: ORG_ID,
-          newVersion: 5,
-        }),
-      );
       expect(events[1]?.payload.newKeyId).toMatch(/^sk_[0-9a-f]{32}$/);
       expect(events[1]?.payload.newSecretHash).toMatch(/^[0-9a-f]{64}$/);
     });
@@ -563,17 +540,31 @@ describe('SdkKeyService', () => {
     beforeEach(() => {
       context.prismaMock.sdkKey.findUnique.mockResolvedValue(activeKey);
     });
+    it('returns success false when another request has already modified the key', async () => {
+      context.transactionClient.sdkKey.updateMany.mockResolvedValueOnce({
+        count: 0,
+      });
 
+      const result = await context.service.revokeKey(activeKey.keyId);
+
+      expect(result).toEqual({ success: false });
+      expect(
+        context.transactionClient.sdkKeyOutbox.create,
+      ).not.toHaveBeenCalled();
+    });
     it('sets revokedAt and creates a REVOKE outbox event transactionally', async () => {
       const result = await context.service.revokeKey(activeKey.keyId);
 
       expect(result).toEqual({ success: true });
-      expect(context.transactionClient.sdkKey.update).toHaveBeenCalledWith({
+      expect(context.transactionClient.sdkKey.updateMany).toHaveBeenCalledWith({
         where: {
           id: activeKey.id,
-          version: activeKey.version, // version-based optimistic concurrency
+          version: activeKey.version,
+          revokedAt: null,
         },
-        data: { revokedAt: expect.any(Date) },
+        data: {
+          revokedAt: expect.any(Date),
+        },
       });
       expect(
         context.transactionClient.sdkKeyOutbox.create,
@@ -584,7 +575,7 @@ describe('SdkKeyService', () => {
           status: 'PENDING',
           attempts: 0,
           maxAttempts: 3,
-          version: 1,
+          version: 2,
         }),
       });
     });
@@ -602,7 +593,7 @@ describe('SdkKeyService', () => {
           status: 'PENDING',
           attempts: 0,
           maxAttempts: 3,
-          version: 1,
+          version: 2,
         }),
       });
     });

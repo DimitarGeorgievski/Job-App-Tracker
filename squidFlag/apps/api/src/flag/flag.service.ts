@@ -1474,6 +1474,11 @@ export class FlagService {
       throw new NotFoundException('Environment not found');
     }
 
+    await this.redisService.getClient().hset(`env-ownership:${env.id}`, {
+      organizationId: env.organizationId,
+      projectId: env.project.id ?? '',
+    });
+
     const flagConfigs = await this.prisma.flagEnvironmentConfig.findMany({
       where: {
         organizationId: resolvedOrgId,

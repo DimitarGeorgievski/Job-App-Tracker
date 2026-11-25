@@ -254,20 +254,24 @@ model RefreshToken {
 }
 
 model SdkKeyOutbox {
-  id           String    @id @default(uuid(7)) @db.Uuid
-  keyId        String    @db.Uuid
-  event        String
-  payload      Json
-  status       String
-  attempts     Int       @default(0)
-  maxAttempts  Int       @default(3)
-  version      Int       @default(1)
-  createdAt    DateTime  @default(now()) @db.Timestamptz(3)
-  reconciledAt DateTime? @db.Timestamptz(3)
-
-  sdkKey SdkKey @relation(fields: [keyId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  id            String    @id @default(uuid(7)) @db.Uuid
+  keyId         String    @db.Uuid
+  event         String
+  payload       Json
+  status        String
+  attempts      Int       @default(0)
+  maxAttempts   Int       @default(3)
+  version       Int       @default(1)
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
+  reconciledAt  DateTime? @db.Timestamptz(3)
+  claimedAt     DateTime? @db.Timestamptz(3)
+  nextAttemptAt DateTime? @db.Timestamptz(3)
+  completedAt   DateTime? @db.Timestamptz(3)
+  lastError     String?   @db.VarChar(2000)
+  sdkKey        SdkKey    @relation(fields: [keyId], references: [id], onDelete: Restrict, onUpdate: Restrict)
 
   @@unique([keyId, version])
   @@index([status, createdAt])
+  @@index([status, nextAttemptAt, createdAt])
   @@map("SdkKeyOutbox")
 }
