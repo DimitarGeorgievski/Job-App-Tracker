@@ -5,6 +5,7 @@ export type KeyScopePayload = {
   environmentId: string | null;
   secretHash: string;
   version: number;
+  expiresAt: string | null;
 };
 
 export type RevokePayload = {
@@ -13,6 +14,7 @@ export type RevokePayload = {
   projectId: string | null;
   environmentId: string | null;
   version: number;
+  expiresAt: string | null;
 };
 
 export type ActivatePayload = {
@@ -22,6 +24,7 @@ export type ActivatePayload = {
   environmentId: string | null;
   newSecretHash: string;
   newVersion: number;
+  expiresAt: string | null;
 };
 
 export type SdkKeyPayload = KeyScopePayload | RevokePayload | ActivatePayload;

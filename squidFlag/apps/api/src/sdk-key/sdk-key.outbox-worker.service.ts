@@ -236,7 +236,10 @@ export class SdkKeyOutboxWorkerService
 
         this.assertKeyPayload(create);
 
-        await this.writeActiveKey(redis, create.keyId, create);
+        await this.writeActiveKey(redis, create.keyId, {
+          ...create,
+          expiresAt: create.expiresAt,
+        });
         return;
       }
 
@@ -271,6 +274,7 @@ export class SdkKeyOutboxWorkerService
           environmentId: activate.environmentId,
           secretHash: activate.newSecretHash,
           version: activate.newVersion,
+          expiresAt: activate.expiresAt,
         });
 
         return;
@@ -325,7 +329,9 @@ export class SdkKeyOutboxWorkerService
       payload.keyId.length === 0 ||
       !Number.isInteger(payload.version) ||
       payload.version < 1 ||
-      !/^[0-9a-f]{64}$/i.test(payload.secretHash)
+      !/^[0-9a-f]{64}$/i.test(payload.secretHash) ||
+      (payload.expiresAt !== null &&
+        isNaN(new Date(payload.expiresAt).getTime()))
     ) {
       throw new Error('Invalid CREATE outbox payload');
     }
@@ -338,7 +344,9 @@ export class SdkKeyOutboxWorkerService
       typeof payload.keyId !== 'string' ||
       payload.keyId.length === 0 ||
       !Number.isInteger(payload.version) ||
-      payload.version < 1
+      payload.version < 1 ||
+      (payload.expiresAt !== null &&
+        isNaN(new Date(payload.expiresAt).getTime()))
     ) {
       throw new Error('Invalid REVOKE outbox payload');
     }
@@ -366,17 +374,18 @@ export class SdkKeyOutboxWorkerService
         'version', ARGV[1],
         'organizationId', ARGV[3],
         'projectId', ARGV[4],
-        'environmentId', ARGV[5]
+        'environmentId', ARGV[5],
+        'expiresAt', ARGV[6]
       )
 
-      redis.call('SREM', KEYS[2], ARGV[6])
+      redis.call('SREM', KEYS[2], ARGV[7])
 
       return 1
     `;
 
     await redis.eval(
       script,
-      2,
+      3,
       key,
       'sdk-key-revoked',
       String(payload.version),
@@ -384,6 +393,7 @@ export class SdkKeyOutboxWorkerService
       payload.organizationId,
       payload.projectId ?? '',
       payload.environmentId ?? '',
+      payload.expiresAt ?? '',
       keyId,
     );
   }
@@ -487,6 +497,7 @@ export class SdkKeyOutboxWorkerService
               secretHash: true,
               version: true,
               revokedAt: true,
+              expiresAt: true,
             },
             orderBy: { id: 'asc' },
           });
@@ -512,6 +523,10 @@ export class SdkKeyOutboxWorkerService
               organizationId: key.organizationId,
               projectId: key.projectId ?? '',
               environmentId: key.environmentId ?? '',
+              expiresAt:
+                key.expiresAt !== null
+                  ? new Date(key.expiresAt).toISOString()
+                  : '',
             });
           }
 

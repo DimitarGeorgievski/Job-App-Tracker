@@ -64,6 +64,7 @@ function makeEvent(
       environmentId: null,
       secretHash: SECRET_HASH,
       version: 1,
+      expiresAt: null,
     },
     status: 'PROCESSING',
     attempts: 1,
@@ -178,6 +179,30 @@ describe('SdkKeyOutboxWorkerService', () => {
   });
 
   describe('applyEvent', () => {
+    it('writes the expiration date to Redis for CREATE events', async () => {
+      const expiresAt = '2027-01-01T12:00:00.000Z';
+      const event = makeEvent({
+        payload: {
+          keyId: KEY_ID,
+          organizationId: ORG_ID,
+          projectId: null,
+          environmentId: null,
+          secretHash: SECRET_HASH,
+          version: 1,
+          expiresAt,
+        },
+      });
+
+      await context.internals.applyEvent(
+        context.redisClient as unknown as Redis,
+        event,
+      );
+
+      const call = context.redisClient.eval.mock.calls[0];
+
+      expect(call?.[1]).toBe(3);
+      expect(call).toContain(expiresAt);
+    });
     it('processes CREATE events and writes the active key to Redis', async () => {
       const event = makeEvent();
 
@@ -190,7 +215,7 @@ describe('SdkKeyOutboxWorkerService', () => {
 
       const call = context.redisClient.eval.mock.calls[0];
 
-      expect(call?.[1]).toBe(2);
+      expect(call?.[1]).toBe(3);
       expect(call?.[2]).toBe(`sdk-key:${KEY_ID}`);
       expect(call?.[3]).toBe('sdk-key-revoked');
       expect(call?.[4]).toBe('1');
@@ -207,6 +232,7 @@ describe('SdkKeyOutboxWorkerService', () => {
           projectId: null,
           environmentId: null,
           version: 2,
+          expiresAt: null,
         },
       });
 
@@ -235,6 +261,7 @@ describe('SdkKeyOutboxWorkerService', () => {
           environmentId: ENVIRONMENT_ID,
           newSecretHash: NEW_SECRET_HASH,
           newVersion: 2,
+          expiresAt: null,
         },
       });
 
@@ -254,7 +281,31 @@ describe('SdkKeyOutboxWorkerService', () => {
       expect(call?.[7]).toBe(PROJECT_ID);
       expect(call?.[8]).toBe(ENVIRONMENT_ID);
     });
+    it('preserves the expiration date when activating a replacement key', async () => {
+      const expiresAt = '2027-01-01T12:00:00.000Z';
 
+      const event = makeEvent({
+        event: 'ACTIVATE',
+        payload: {
+          newKeyId: NEW_KEY_ID,
+          organizationId: ORG_ID,
+          projectId: PROJECT_ID,
+          environmentId: ENVIRONMENT_ID,
+          newSecretHash: NEW_SECRET_HASH,
+          newVersion: 2,
+          expiresAt,
+        },
+      });
+
+      await context.internals.applyEvent(
+        context.redisClient as unknown as Redis,
+        event,
+      );
+
+      const call = context.redisClient.eval.mock.calls[0];
+
+      expect(call).toContain(expiresAt);
+    });
     it('rejects a non-object payload', async () => {
       const event = makeEvent({ payload: 'invalid' });
 
@@ -591,6 +642,7 @@ describe('SdkKeyOutboxWorkerService', () => {
           secretHash: SECRET_HASH,
           version: 1,
           revokedAt: null,
+          expiresAt: new Date('2027-01-01T12:00:00.000Z'),
         },
         {
           keyId: NEW_KEY_ID,
@@ -600,6 +652,7 @@ describe('SdkKeyOutboxWorkerService', () => {
           secretHash: NEW_SECRET_HASH,
           version: 2,
           revokedAt: new Date(),
+          expiresAt: null,
         },
       ]);
 
@@ -620,6 +673,7 @@ describe('SdkKeyOutboxWorkerService', () => {
           secretHash: true,
           version: true,
           revokedAt: true,
+          expiresAt: true,
         },
         orderBy: { id: 'asc' },
       });
@@ -642,6 +696,7 @@ describe('SdkKeyOutboxWorkerService', () => {
         organizationId: ORG_ID,
         projectId: PROJECT_ID,
         environmentId: ENVIRONMENT_ID,
+        expiresAt: '2027-01-01T12:00:00.000Z',
       });
 
       expect(context.pipeline.sadd).toHaveBeenCalledWith(

@@ -91,6 +91,21 @@ export class EvaluatorService {
       );
     }
 
+    const storedExpiresAt = await redis.hget(key, 'expiresAt');
+    if (storedExpiresAt) {
+      const expirationTime = Date.parse(storedExpiresAt);
+
+      if (Number.isNaN(expirationTime)) {
+        throw new ServiceUnavailableException(
+          'SDK key expiration metadata is invalid',
+        );
+      }
+
+      if (expirationTime <= Date.now()) {
+        throw new UnauthorizedException('SDK key has expired');
+      }
+    }
+
     const storedOrganizationId =
       (await redis.hget(key, 'organizationId')) ?? '';
     const storedProjectId = (await redis.hget(key, 'projectId')) ?? '';
@@ -266,6 +281,12 @@ export class EvaluatorService {
 
     await this.resolveSdkKey(credentials.keyId, credentials.secret, envId);
 
+    const redis = this.redisService.getClient();
+    const key = `sdk-key:${credentials.keyId}`;
+    const storedVersion = await redis.hget(key, 'version');
+    if (storedVersion) {
+      context['keyVersion'] = Number(storedVersion);
+    }
     return this.evaluate(flagKey, context, envId);
   }
 }

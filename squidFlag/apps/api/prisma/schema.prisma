@@ -197,6 +197,7 @@ model SdkKey {
   environmentId   String?        @db.Uuid
   secretHash      String
   version         Int            @default(1)
+  expiresAt       DateTime?      @db.Timestamptz(3)
   revokedAt       DateTime?      @db.Timestamptz(3)
   createdAt       DateTime       @default(now()) @db.Timestamptz(3)
   updatedAt       DateTime       @updatedAt @db.Timestamptz(3)

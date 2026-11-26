@@ -29,6 +29,7 @@ type KeyFields = {
   projectId: string | null;
   environmentId: string | null;
   organizationId: string | null;
+  expiresAt?: string | null;
 };
 
 function hashSecret(secret: string): string {
@@ -66,6 +67,9 @@ function makeService(
 
     if (field === 'organizationId') {
       return fields.organizationId ?? '';
+    }
+    if (field === 'expiresAt') {
+      return fields.expiresAt ?? null;
     }
 
     return null;
@@ -196,7 +200,60 @@ describe('EvaluatorService SDK key resolution', () => {
         service.resolveSdkKey(SDK_KEY_ID, VALID_SECRET, ENV_ID),
       ).resolves.toBeUndefined();
     });
+    it('accepts a key without an expiration date', async () => {
+      const { service } = makeService({
+        secretHash: hashSecret(VALID_SECRET),
+        projectId: null,
+        environmentId: null,
+        organizationId: ORGANIZATION_ID,
+        expiresAt: null,
+      });
 
+      await expect(
+        service.resolveSdkKey(SDK_KEY_ID, VALID_SECRET, ENV_ID),
+      ).resolves.toBeUndefined();
+    });
+
+    it('accepts a key with a future expiration date', async () => {
+      const { service } = makeService({
+        secretHash: hashSecret(VALID_SECRET),
+        projectId: null,
+        environmentId: null,
+        organizationId: ORGANIZATION_ID,
+        expiresAt: '2099-01-01T12:00:00.000Z',
+      });
+
+      await expect(
+        service.resolveSdkKey(SDK_KEY_ID, VALID_SECRET, ENV_ID),
+      ).resolves.toBeUndefined();
+    });
+
+    it('rejects an expired SDK key', async () => {
+      const { service } = makeService({
+        secretHash: hashSecret(VALID_SECRET),
+        projectId: null,
+        environmentId: null,
+        organizationId: ORGANIZATION_ID,
+        expiresAt: '2020-01-01T12:00:00.000Z',
+      });
+
+      await expect(
+        service.resolveSdkKey(SDK_KEY_ID, VALID_SECRET, ENV_ID),
+      ).rejects.toThrow(UnauthorizedException);
+    });
+    it('fails closed when SDK key expiration metadata is malformed', async () => {
+      const { service } = makeService({
+        secretHash: hashSecret(VALID_SECRET),
+        projectId: null,
+        environmentId: null,
+        organizationId: ORGANIZATION_ID,
+        expiresAt: 'invalid-date',
+      });
+
+      await expect(
+        service.resolveSdkKey(SDK_KEY_ID, VALID_SECRET, ENV_ID),
+      ).rejects.toThrow(ServiceUnavailableException);
+    });
     it('rejects a revoked SDK key', async () => {
       const { service } = makeService(
         {

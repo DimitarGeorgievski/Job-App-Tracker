@@ -16,6 +16,7 @@ export class SdkKeyService {
     actorUserId: string,
     projectId?: string,
     environmentId?: string,
+    expiresAt?: Date,
   ): Promise<{
     keyId: string;
     secret: string;
@@ -38,6 +39,7 @@ export class SdkKeyService {
           version: 1,
           projectId: projectId ?? null,
           environmentId: environmentId ?? null,
+          expiresAt,
           createdByUserId: actorUserId,
         },
       });
@@ -53,6 +55,7 @@ export class SdkKeyService {
             environmentId: key.environmentId,
             secretHash: key.secretHash,
             version: key.version,
+            expiresAt: key.expiresAt?.toISOString() ?? null,
           },
           status: 'PENDING',
           attempts: 0,
@@ -118,6 +121,7 @@ export class SdkKeyService {
         environmentId: true,
         version: true,
         revokedAt: true,
+        expiresAt: true,
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -134,6 +138,7 @@ export class SdkKeyService {
       environmentId: key.environmentId ?? undefined,
       version: key.version,
       isActive: key.revokedAt === null,
+      expiresAt: key.expiresAt,
     }));
   }
 
@@ -193,6 +198,7 @@ export class SdkKeyService {
           environmentId: currentKey.environmentId,
           secretHash: newSecretHash,
           version: newVersion,
+          expiresAt: currentKey.expiresAt,
           createdByUserId: actorUserId,
         },
       });
@@ -207,6 +213,7 @@ export class SdkKeyService {
             projectId: currentKey.projectId,
             environmentId: currentKey.environmentId,
             version: currentKey.version,
+            expiresAt: currentKey.expiresAt?.toISOString() ?? null,
           },
           status: 'PENDING',
           attempts: 0,
@@ -226,6 +233,7 @@ export class SdkKeyService {
             environmentId: newKey.environmentId,
             newSecretHash: newKey.secretHash,
             newVersion: newKey.version,
+            expiresAt: newKey.expiresAt?.toISOString() ?? null,
           },
           status: 'PENDING',
           attempts: 0,
@@ -273,6 +281,7 @@ export class SdkKeyService {
             projectId: key.projectId,
             environmentId: key.environmentId,
             version: key.version,
+            expiresAt: key.expiresAt?.toISOString() ?? null,
           },
           status: 'PENDING',
           attempts: 0,
@@ -296,6 +305,7 @@ export class SdkKeyService {
         environmentId: true,
         version: true,
         revokedAt: true,
+        expiresAt: true,
       },
     });
 
@@ -315,6 +325,7 @@ export class SdkKeyService {
       environmentId: key.environmentId,
       version: key.version,
       isActive: key.revokedAt === null,
+      expiresAt: key.expiresAt,
     };
   }
 }
