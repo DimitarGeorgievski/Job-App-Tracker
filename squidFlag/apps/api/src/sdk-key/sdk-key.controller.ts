@@ -84,8 +84,8 @@ export class SdkKeyController {
   @RequireOrgPermission('sdk:revoke')
   async revoke(
     @Param('keyId') keyId: string,
-    @CurrentUser() _user: { sub: string },
+    @CurrentUser() user: { sub: string },
   ) {
-    return await this.service.revokeKey(keyId);
+    return await this.service.revokeKey(keyId, user.sub);
   }
 }

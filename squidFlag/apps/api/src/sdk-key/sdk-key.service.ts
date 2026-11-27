@@ -63,6 +63,24 @@ export class SdkKeyService {
           version: 1,
         },
       });
+
+      await tx.auditLog.create({
+        data: {
+          organizationId,
+          actorUserId,
+          actorLabel: `sdk-key-service:${actorUserId}`,
+          action: 'SDK_KEY_CREATE',
+          targetType: 'SDK_KEY',
+          targetId: key.id,
+          metadata: {
+            keyId: key.keyId,
+            version: 1,
+            projectId: key.projectId,
+            environmentId: key.environmentId,
+            expiresAt: key.expiresAt?.toISOString() ?? null,
+          },
+        },
+      });
     });
 
     return { keyId, secret, version: 1 };
@@ -241,12 +259,35 @@ export class SdkKeyService {
           version: 1,
         },
       });
+
+      await tx.auditLog.create({
+        data: {
+          organizationId: currentKey.organizationId,
+          actorUserId,
+          actorLabel: `sdk-key-service:${actorUserId}`,
+          action: 'SDK_KEY_ROTATE',
+          targetType: 'SDK_KEY',
+          targetId: newKey.id,
+          metadata: {
+            oldKeyId: currentKey.keyId,
+            oldVersion: currentKey.version,
+            newKeyId: newKey.keyId,
+            newVersion: newKey.version,
+            projectId: newKey.projectId,
+            environmentId: newKey.environmentId,
+            expiresAt: newKey.expiresAt?.toISOString() ?? null,
+          },
+        },
+      });
     });
 
     return { newKeyId, newSecret, newVersion };
   }
 
-  async revokeKey(keyId: string): Promise<{ success: boolean }> {
+  async revokeKey(
+    keyId: string,
+    actorUserId: string,
+  ): Promise<{ success: boolean }> {
     const key = await this.prisma.sdkKey.findUnique({
       where: { keyId },
     });
@@ -256,6 +297,7 @@ export class SdkKeyService {
     }
 
     return this.prisma.$transaction(async (tx) => {
+      const revokedAt = new Date();
       const revokeResult = await tx.sdkKey.updateMany({
         where: {
           id: key.id,
@@ -263,7 +305,7 @@ export class SdkKeyService {
           revokedAt: null,
         },
         data: {
-          revokedAt: new Date(),
+          revokedAt: revokedAt,
         },
       });
 
@@ -287,6 +329,24 @@ export class SdkKeyService {
           attempts: 0,
           maxAttempts: 3,
           version: 2,
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          organizationId: key.organizationId,
+          actorUserId,
+          actorLabel: `sdk-key-service:${actorUserId}`,
+          action: 'SDK_KEY_REVOKE',
+          targetType: 'SDK_KEY',
+          targetId: key.id,
+          metadata: {
+            keyId: key.keyId,
+            version: key.version,
+            projectId: key.projectId,
+            environmentId: key.environmentId,
+            revokedAt: revokedAt.toISOString(),
+          },
         },
       });
 

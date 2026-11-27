@@ -127,6 +127,12 @@ const transactionClient = {
       Promise<{ id: string }>
     >(() => Promise.resolve({ id: 'outbox-record' })),
   },
+  auditLog: {
+    create: typedMock<
+      [{ data: Record<string, unknown> }],
+      Promise<{ id: string }>
+    >(() => Promise.resolve({ id: 'audit-record' })),
+  },
 };
 
 function makeService() {
@@ -279,7 +285,83 @@ describe('SdkKeyService integration-style tests', () => {
         createHmac('sha256', PEPPER).update(result.secret).digest('hex'),
       );
     });
+    it('creates exactly one audit log with the correct actor and metadata', async () => {
+      const result = await service.createKey(
+        ORG_ID,
+        USER_ID,
+        PROJECT_ID,
+        ENVIRONMENT_ID,
+      );
 
+      expect(context.transactionClient.auditLog.create.mock.calls).toHaveLength(
+        1,
+      );
+
+      const auditData = getCallData(context.transactionClient.auditLog.create);
+
+      expect(auditData).toEqual(
+        expect.objectContaining({
+          organizationId: ORG_ID,
+          actorUserId: USER_ID,
+          actorLabel: `sdk-key-service:${USER_ID}`,
+          action: 'SDK_KEY_CREATE',
+          targetType: 'SDK_KEY',
+          targetId: expect.any(String),
+          metadata: expect.objectContaining({
+            keyId: result.keyId,
+            version: 1,
+            projectId: PROJECT_ID,
+            environmentId: ENVIRONMENT_ID,
+            expiresAt: null,
+          }),
+        }),
+      );
+
+      const metadata = auditData.metadata as Record<string, unknown>;
+
+      expect(metadata).not.toHaveProperty('secret');
+      expect(metadata).not.toHaveProperty('secretHash');
+      expect(JSON.stringify(metadata)).not.toContain(result.secret);
+    });
+
+    it('includes the expiration date in CREATE audit metadata', async () => {
+      const expiresAt = new Date('2027-11-30T12:00:00.000Z');
+
+      await service.createKey(
+        ORG_ID,
+        USER_ID,
+        PROJECT_ID,
+        ENVIRONMENT_ID,
+        expiresAt,
+      );
+
+      const auditData = getCallData(context.transactionClient.auditLog.create);
+
+      const metadata = auditData.metadata as Record<string, unknown>;
+
+      expect(metadata.expiresAt).toBe(expiresAt.toISOString());
+    });
+
+    it('propagates audit log failures during key creation', async () => {
+      context.transactionClient.auditLog.create.mockRejectedValueOnce(
+        new Error('Audit database unavailable'),
+      );
+
+      await expect(service.createKey(ORG_ID, USER_ID)).rejects.toThrow(
+        'Audit database unavailable',
+      );
+
+      expect(context.prismaMock.$transaction.mock.calls).toHaveLength(1);
+      expect(context.transactionClient.sdkKey.create.mock.calls).toHaveLength(
+        1,
+      );
+      expect(
+        context.transactionClient.sdkKeyOutbox.create.mock.calls,
+      ).toHaveLength(1);
+      expect(context.transactionClient.auditLog.create.mock.calls).toHaveLength(
+        1,
+      );
+    });
     it('creates a project-scoped key when a project is provided without an environment', async () => {
       const result = await service.createKey(ORG_ID, USER_ID, PROJECT_ID);
 
@@ -425,7 +507,86 @@ describe('SdkKeyService integration-style tests', () => {
         }),
       );
     });
+    it('creates exactly one audit log for the complete rotation', async () => {
+      const result = await service.rotateKey('sk_old', USER_ID);
 
+      expect(context.transactionClient.auditLog.create.mock.calls).toHaveLength(
+        1,
+      );
+
+      const auditData = getCallData(context.transactionClient.auditLog.create);
+
+      expect(auditData).toEqual(
+        expect.objectContaining({
+          organizationId: ORG_ID,
+          actorUserId: USER_ID,
+          actorLabel: `sdk-key-service:${USER_ID}`,
+          action: 'SDK_KEY_ROTATE',
+          targetType: 'SDK_KEY',
+          targetId: expect.any(String),
+          metadata: expect.objectContaining({
+            oldKeyId: 'sk_old',
+            oldVersion: 1,
+            newKeyId: result.newKeyId,
+            newVersion: 2,
+            projectId: null,
+            environmentId: null,
+            expiresAt: null,
+          }),
+        }),
+      );
+
+      const metadata = auditData.metadata as Record<string, unknown>;
+
+      expect(metadata).not.toHaveProperty('secret');
+      expect(metadata).not.toHaveProperty('secretHash');
+      expect(metadata).not.toHaveProperty('newSecret');
+      expect(metadata).not.toHaveProperty('newSecretHash');
+      expect(JSON.stringify(metadata)).not.toContain(result.newSecret);
+    });
+
+    it('does not create an audit log when rotation compare-and-swap fails', async () => {
+      context.transactionClient.sdkKey.updateMany.mockResolvedValueOnce({
+        count: 0,
+      });
+
+      await expect(service.rotateKey('sk_old', USER_ID)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+
+      expect(context.transactionClient.sdkKey.create.mock.calls).toHaveLength(
+        0,
+      );
+      expect(
+        context.transactionClient.sdkKeyOutbox.create.mock.calls,
+      ).toHaveLength(0);
+      expect(context.transactionClient.auditLog.create.mock.calls).toHaveLength(
+        0,
+      );
+    });
+
+    it('propagates audit log failures during rotation', async () => {
+      context.transactionClient.auditLog.create.mockRejectedValueOnce(
+        new Error('Audit database unavailable'),
+      );
+
+      await expect(service.rotateKey('sk_old', USER_ID)).rejects.toThrow(
+        'Audit database unavailable',
+      );
+
+      expect(
+        context.transactionClient.sdkKey.updateMany.mock.calls,
+      ).toHaveLength(1);
+      expect(context.transactionClient.sdkKey.create.mock.calls).toHaveLength(
+        1,
+      );
+      expect(
+        context.transactionClient.sdkKeyOutbox.create.mock.calls,
+      ).toHaveLength(2);
+      expect(context.transactionClient.auditLog.create.mock.calls).toHaveLength(
+        1,
+      );
+    });
     it('creates a replacement key with a new keyId, secret, and incremented version', async () => {
       const result = await service.rotateKey('sk_old', USER_ID);
 
@@ -533,7 +694,7 @@ describe('SdkKeyService integration-style tests', () => {
         }),
       );
 
-      const result = await service.revokeKey('sk_revoke');
+      const result = await service.revokeKey('sk_revoke', USER_ID);
 
       expect(result).toEqual({ success: true });
       expect(context.prismaMock.$transaction.mock.calls).toHaveLength(1);
@@ -563,13 +724,103 @@ describe('SdkKeyService integration-style tests', () => {
         }),
       );
     });
+    it('creates exactly one audit log for a successful revocation', async () => {
+      context.prismaMock.sdkKey.findUnique.mockResolvedValueOnce(
+        makeKey({
+          id: 'internal-to-revoke',
+          keyId: 'sk_revoke',
+          createdByUserId: 'original-creator',
+        }),
+      );
 
+      const result = await service.revokeKey('sk_revoke', USER_ID);
+
+      expect(result).toEqual({ success: true });
+
+      expect(context.transactionClient.auditLog.create.mock.calls).toHaveLength(
+        1,
+      );
+
+      const auditData = getCallData(context.transactionClient.auditLog.create);
+
+      expect(auditData).toEqual(
+        expect.objectContaining({
+          organizationId: ORG_ID,
+          actorUserId: USER_ID,
+          actorLabel: `sdk-key-service:${USER_ID}`,
+          action: 'SDK_KEY_REVOKE',
+          targetType: 'SDK_KEY',
+          targetId: 'internal-to-revoke',
+          metadata: expect.objectContaining({
+            keyId: 'sk_revoke',
+            version: 1,
+            projectId: null,
+            environmentId: null,
+            revokedAt: expect.any(String),
+          }),
+        }),
+      );
+
+      expect(auditData.actorUserId).not.toBe('original-creator');
+
+      const metadata = auditData.metadata as Record<string, unknown>;
+
+      expect(metadata).not.toHaveProperty('secret');
+      expect(metadata).not.toHaveProperty('secretHash');
+    });
+
+    it('does not create an audit log when revoke compare-and-swap fails', async () => {
+      context.prismaMock.sdkKey.findUnique.mockResolvedValueOnce(
+        makeKey({ id: 'internal-to-revoke', keyId: 'sk_revoke' }),
+      );
+
+      context.transactionClient.sdkKey.updateMany.mockResolvedValueOnce({
+        count: 0,
+      });
+
+      await expect(service.revokeKey('sk_revoke', USER_ID)).resolves.toEqual({
+        success: false,
+      });
+
+      expect(
+        context.transactionClient.sdkKeyOutbox.create.mock.calls,
+      ).toHaveLength(0);
+      expect(context.transactionClient.auditLog.create.mock.calls).toHaveLength(
+        0,
+      );
+    });
+
+    it('propagates audit log failures during revocation', async () => {
+      context.prismaMock.sdkKey.findUnique.mockResolvedValueOnce(
+        makeKey({ id: 'internal-to-revoke', keyId: 'sk_revoke' }),
+      );
+
+      context.transactionClient.auditLog.create.mockRejectedValueOnce(
+        new Error('Audit database unavailable'),
+      );
+
+      await expect(service.revokeKey('sk_revoke', USER_ID)).rejects.toThrow(
+        'Audit database unavailable',
+      );
+
+      expect(
+        context.transactionClient.sdkKey.updateMany.mock.calls,
+      ).toHaveLength(1);
+      expect(
+        context.transactionClient.sdkKeyOutbox.create.mock.calls,
+      ).toHaveLength(1);
+      expect(context.transactionClient.auditLog.create.mock.calls).toHaveLength(
+        1,
+      );
+    });
     it('returns success false when the key is already revoked', async () => {
       context.prismaMock.sdkKey.findUnique.mockResolvedValueOnce(
         makeKey({ revokedAt: new Date() }),
       );
 
-      await expect(service.revokeKey('sk_already_revoked')).resolves.toEqual({
+      await expect(
+        service.revokeKey('sk_already_revoked', USER_ID),
+      ).resolves.toEqual({
         success: false,
       });
       expect(context.prismaMock.$transaction.mock.calls).toHaveLength(0);
@@ -579,7 +830,7 @@ describe('SdkKeyService integration-style tests', () => {
     it('returns success false when the key does not exist', async () => {
       context.prismaMock.sdkKey.findUnique.mockResolvedValueOnce(null);
 
-      await expect(service.revokeKey('sk_missing')).resolves.toEqual({
+      await expect(service.revokeKey('sk_missing', USER_ID)).resolves.toEqual({
         success: false,
       });
       expect(context.prismaMock.$transaction.mock.calls).toHaveLength(0);
@@ -593,7 +844,7 @@ describe('SdkKeyService integration-style tests', () => {
         new Error('Redis unavailable'),
       );
 
-      const result = await service.revokeKey('sk_redis_failure');
+      const result = await service.revokeKey('sk_redis_failure', USER_ID);
 
       expect(result).toEqual({ success: true });
       expect(

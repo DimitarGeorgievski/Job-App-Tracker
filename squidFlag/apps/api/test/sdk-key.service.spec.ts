@@ -117,6 +117,18 @@ function makeService() {
       ),
       updateMany: mockFn().mockResolvedValue({ count: 1 }),
     },
+    auditLog: {
+      create: mockFn(({ data }: { data: Record<string, unknown> }) => ({
+        id: 'audit-log-id',
+        organizationId: String(data.organizationId),
+        actorUserId: String(data.actorUserId),
+        actorLabel: String(data.actorLabel),
+        action: String(data.action),
+        targetType: String(data.targetType),
+        targetId: String(data.targetId),
+        metadata: data.metadata,
+      })),
+    },
     sdkKeyOutbox: {
       create: mockFn(({ data }: { data: Record<string, unknown> }) =>
         makeOutbox(data, `outbox-${Math.random()}`),
@@ -142,6 +154,18 @@ function makeService() {
         }),
       ]),
       findUnique: mockFn().mockResolvedValue(makeKey()),
+    },
+    auditLog: {
+      create: mockFn(({ data }: { data: Record<string, unknown> }) => ({
+        id: 'audit-log-id',
+        organizationId: String(data.organizationId),
+        actorUserId: String(data.actorUserId),
+        actorLabel: String(data.actorLabel),
+        action: String(data.action),
+        targetType: String(data.targetType),
+        targetId: String(data.targetId),
+        metadata: data.metadata,
+      })),
     },
   };
 
@@ -545,7 +569,7 @@ describe('SdkKeyService', () => {
         count: 0,
       });
 
-      const result = await context.service.revokeKey(activeKey.keyId);
+      const result = await context.service.revokeKey(activeKey.keyId, USER_ID);
 
       expect(result).toEqual({ success: false });
       expect(
@@ -553,7 +577,7 @@ describe('SdkKeyService', () => {
       ).not.toHaveBeenCalled();
     });
     it('sets revokedAt and creates a REVOKE outbox event transactionally', async () => {
-      const result = await context.service.revokeKey(activeKey.keyId);
+      const result = await context.service.revokeKey(activeKey.keyId, USER_ID);
 
       expect(result).toEqual({ success: true });
       expect(context.transactionClient.sdkKey.updateMany).toHaveBeenCalledWith({
@@ -578,10 +602,19 @@ describe('SdkKeyService', () => {
           version: 2,
         }),
       });
+      expect(context.transactionClient.auditLog.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            action: 'SDK_KEY_REVOKE',
+            actorUserId: USER_ID,
+            organizationId: ORG_ID,
+          }),
+        }),
+      );
     });
 
     it('creates a REVOKE outbox event when the key is revoked', async () => {
-      const result = await context.service.revokeKey(activeKey.keyId);
+      const result = await context.service.revokeKey(activeKey.keyId, USER_ID);
 
       expect(result).toEqual({ success: true });
       expect(
@@ -596,12 +629,21 @@ describe('SdkKeyService', () => {
           version: 2,
         }),
       });
+      expect(context.transactionClient.auditLog.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            action: 'SDK_KEY_REVOKE',
+            actorUserId: USER_ID,
+            organizationId: ORG_ID,
+          }),
+        }),
+      );
     });
 
     it('returns success false when the key does not exist', async () => {
       context.prismaMock.sdkKey.findUnique.mockResolvedValueOnce(null);
 
-      const result = await context.service.revokeKey('sk_missing');
+      const result = await context.service.revokeKey('sk_missing', USER_ID);
 
       expect(result).toEqual({ success: false });
       expect(context.prismaMock.$transaction).not.toHaveBeenCalled();
@@ -612,7 +654,10 @@ describe('SdkKeyService', () => {
         makeKey({ revokedAt: new Date() }),
       );
 
-      const result = await context.service.revokeKey('sk_already_revoked');
+      const result = await context.service.revokeKey(
+        'sk_already_revoked',
+        USER_ID,
+      );
 
       expect(result).toEqual({ success: false });
       expect(context.prismaMock.$transaction).not.toHaveBeenCalled();
@@ -623,7 +668,7 @@ describe('SdkKeyService', () => {
 
     it('returns success true when Redis synchronization fails because the outbox is persisted', async () => {
       // Redis unavailability is handled by the outbox worker, not the service
-      const result = await context.service.revokeKey(activeKey.keyId);
+      const result = await context.service.revokeKey(activeKey.keyId, USER_ID);
 
       expect(result).toEqual({ success: true });
       expect(
