@@ -30,6 +30,7 @@ type KeyFields = {
   environmentId: string | null;
   organizationId: string | null;
   expiresAt?: string | null;
+  version?: string | null;
 };
 
 function hashSecret(secret: string): string {
@@ -70,6 +71,9 @@ function makeService(
     }
     if (field === 'expiresAt') {
       return fields.expiresAt ?? null;
+    }
+    if (field === 'version') {
+      return fields.version ?? null;
     }
 
     return null;
@@ -119,6 +123,7 @@ describe('EvaluatorService SDK key resolution', () => {
         projectId: null,
         environmentId: null,
         organizationId: ORGANIZATION_ID,
+        version: '1',
       });
 
       const evaluateSpy = jest
@@ -143,6 +148,7 @@ describe('EvaluatorService SDK key resolution', () => {
         projectId: 'another-project',
         environmentId: null,
         organizationId: ORGANIZATION_ID,
+        version: '1',
       });
 
       const evaluateSpy = jest
@@ -167,6 +173,7 @@ describe('EvaluatorService SDK key resolution', () => {
         projectId: null,
         environmentId: null,
         organizationId: ORGANIZATION_ID,
+        version: '1',
       });
 
       const expectedResult = {} as never;
@@ -184,7 +191,11 @@ describe('EvaluatorService SDK key resolution', () => {
         ),
       ).resolves.toBe(expectedResult);
 
-      expect(evaluateSpy).toHaveBeenCalledWith('new-dashboard', {}, ENV_ID);
+      expect(evaluateSpy).toHaveBeenCalledWith(
+        'new-dashboard',
+        { keyVersion: 1 },
+        ENV_ID,
+      );
     });
   });
   describe('resolveSdkKey', () => {
@@ -194,6 +205,7 @@ describe('EvaluatorService SDK key resolution', () => {
         projectId: null,
         environmentId: null,
         organizationId: ORGANIZATION_ID,
+        version: '1',
       });
 
       await expect(
@@ -207,6 +219,7 @@ describe('EvaluatorService SDK key resolution', () => {
         environmentId: null,
         organizationId: ORGANIZATION_ID,
         expiresAt: null,
+        version: '1',
       });
 
       await expect(
@@ -221,6 +234,7 @@ describe('EvaluatorService SDK key resolution', () => {
         environmentId: null,
         organizationId: ORGANIZATION_ID,
         expiresAt: '2099-01-01T12:00:00.000Z',
+        version: '1',
       });
 
       await expect(
@@ -235,6 +249,7 @@ describe('EvaluatorService SDK key resolution', () => {
         environmentId: null,
         organizationId: ORGANIZATION_ID,
         expiresAt: '2020-01-01T12:00:00.000Z',
+        version: '1',
       });
 
       await expect(
@@ -248,6 +263,7 @@ describe('EvaluatorService SDK key resolution', () => {
         environmentId: null,
         organizationId: ORGANIZATION_ID,
         expiresAt: 'invalid-date',
+        version: '1',
       });
 
       await expect(
@@ -261,6 +277,7 @@ describe('EvaluatorService SDK key resolution', () => {
           projectId: null,
           environmentId: null,
           organizationId: '',
+          version: '1',
         },
         { revoked: 1 },
       );
@@ -277,6 +294,7 @@ describe('EvaluatorService SDK key resolution', () => {
           projectId: null,
           environmentId: null,
           organizationId: '',
+          version: '1',
         },
         { reconciliationComplete: '0' },
       );
@@ -293,6 +311,7 @@ describe('EvaluatorService SDK key resolution', () => {
           projectId: null,
           environmentId: null,
           organizationId: '',
+          version: '1',
         },
         { redisStatus: 'connecting' },
       );
@@ -308,6 +327,7 @@ describe('EvaluatorService SDK key resolution', () => {
         projectId: null,
         environmentId: null,
         organizationId: '',
+        version: '1',
       });
 
       await expect(
@@ -321,6 +341,7 @@ describe('EvaluatorService SDK key resolution', () => {
         projectId: PROJECT_ID,
         environmentId: ENV_ID,
         organizationId: ORGANIZATION_ID,
+        version: '1',
       });
 
       await expect(
@@ -334,6 +355,7 @@ describe('EvaluatorService SDK key resolution', () => {
         projectId: null,
         environmentId: null,
         organizationId: '',
+        version: '1',
       });
 
       await expect(
@@ -347,6 +369,7 @@ describe('EvaluatorService SDK key resolution', () => {
         projectId: null,
         environmentId: null,
         organizationId: null,
+        version: '1',
       });
 
       await expect(
@@ -360,6 +383,7 @@ describe('EvaluatorService SDK key resolution', () => {
         projectId: PROJECT_ID,
         environmentId: '01934f2a-7b3c-7abc-8def-0123456789ad',
         organizationId: PROJECT_ID,
+        version: '1',
       });
 
       await expect(
@@ -373,6 +397,7 @@ describe('EvaluatorService SDK key resolution', () => {
         projectId: null,
         environmentId: null,
         organizationId: null,
+        version: '1',
       });
 
       await expect(
@@ -386,6 +411,7 @@ describe('EvaluatorService SDK key resolution', () => {
         projectId: null,
         environmentId: null,
         organizationId: ORGANIZATION_ID,
+        version: '1',
       });
 
       await service.resolveSdkKey(SDK_KEY_ID, VALID_SECRET, ENV_ID);
@@ -402,6 +428,7 @@ describe('EvaluatorService SDK key resolution', () => {
         projectId: null,
         environmentId: null,
         organizationId: null,
+        version: '1',
       });
 
       const redisClient = service['redisService'].getClient();
@@ -418,6 +445,7 @@ describe('EvaluatorService SDK key resolution', () => {
         projectId: null,
         environmentId: null,
         organizationId: ORGANIZATION_ID,
+        version: '1',
       });
 
       await expect(
@@ -432,6 +460,7 @@ describe('EvaluatorService SDK key resolution', () => {
           projectId: 'another-project',
           environmentId: null,
           organizationId: ORGANIZATION_ID,
+          version: '1',
         },
         {
           environmentOwnership: {
@@ -450,6 +479,7 @@ describe('EvaluatorService SDK key resolution', () => {
         projectId: null,
         environmentId: ENV_ID,
         organizationId: ORGANIZATION_ID,
+        version: '1',
       });
 
       await expect(
@@ -462,6 +492,7 @@ describe('EvaluatorService SDK key resolution', () => {
         projectId: PROJECT_ID,
         environmentId: ENV_ID,
         organizationId: ORGANIZATION_ID,
+        version: '1',
       });
 
       await expect(
@@ -475,6 +506,7 @@ describe('EvaluatorService SDK key resolution', () => {
         projectId: PROJECT_ID,
         environmentId: '01934f2a-7b3c-7abc-8def-0123456789ad',
         organizationId: PROJECT_ID,
+        version: '1',
       });
 
       await expect(

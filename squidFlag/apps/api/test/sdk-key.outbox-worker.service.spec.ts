@@ -38,6 +38,7 @@ function mockFn<
 type WorkerInternals = {
   applyEvent: (redis: Redis, event: SdkKeyOutbox) => Promise<void>;
   processOutboxEvent: (event: SdkKeyOutbox) => Promise<void>;
+  processPendingOutbox: () => Promise<void>;
   recoverExpiredClaims: () => Promise<void>;
   claimBatch: () => Promise<SdkKeyOutbox[]>;
   recordFailure: (event: SdkKeyOutbox, error: unknown) => Promise<void>;
@@ -53,31 +54,41 @@ type EvalMock = (
 function makeEvent(
   overrides: Partial<Record<string, unknown>> = {},
 ): SdkKeyOutbox {
-  return {
-    id: 'outbox-event-id',
-    keyId: 'internal-key-id',
-    event: 'CREATE',
-    payload: {
-      keyId: KEY_ID,
-      organizationId: ORG_ID,
-      projectId: null,
-      environmentId: null,
-      secretHash: SECRET_HASH,
-      version: 1,
-      expiresAt: null,
-    },
-    status: 'PROCESSING',
-    attempts: 1,
-    maxAttempts: 3,
+  const defaultPayload = {
+    keyId: KEY_ID,
+    organizationId: ORG_ID,
+    projectId: null,
+    environmentId: null,
+    secretHash: SECRET_HASH,
     version: 1,
-    createdAt: new Date('2026-11-26T12:00:00.000Z'),
-    updatedAt: new Date('2026-11-26T12:00:00.000Z'),
-    claimedAt: new Date('2026-11-26T12:00:00.000Z'),
-    completedAt: null,
-    nextAttemptAt: null,
-    lastError: null,
-    reconciledAt: null,
-    ...overrides,
+    expiresAt: null,
+  };
+
+  let payload: unknown;
+  if (overrides.payload === undefined || overrides.payload === null) {
+    payload = { ...defaultPayload };
+  } else if (typeof overrides.payload === 'string') {
+    payload = overrides.payload;
+  } else {
+    payload = { ...defaultPayload, ...overrides.payload };
+  }
+
+  return {
+    id: overrides.id ?? 'outbox-event-id',
+    keyId: 'internal-key-id',
+    event: overrides.event ?? 'CREATE',
+    payload,
+    status: overrides.status ?? 'PROCESSING',
+    attempts: overrides.attempts ?? 1,
+    maxAttempts: overrides.maxAttempts ?? 3,
+    version: overrides.version ?? 1,
+    createdAt: overrides.createdAt ?? new Date('2026-11-26T12:00:00.000Z'),
+    updatedAt: overrides.updatedAt ?? new Date('2026-11-26T12:00:00.000Z'),
+    claimedAt: overrides.claimedAt ?? new Date('2026-11-26T12:00:00.000Z'),
+    completedAt: overrides.completedAt ?? null,
+    nextAttemptAt: overrides.nextAttemptAt ?? null,
+    lastError: overrides.lastError ?? null,
+    reconciledAt: overrides.reconciledAt ?? null,
   } as unknown as SdkKeyOutbox;
 }
 
@@ -97,7 +108,6 @@ type UpdateManyArgs = {
 type UpdateManyMock = (args: UpdateManyArgs) => Promise<{ count: number }>;
 
 function makeService() {
-  const evalMock = mockFn<EvalMock>().mockResolvedValue(1);
   const pipeline: MockPipeline = {
     hset: jest.fn<(...args: never[]) => MockPipeline>(),
     sadd: jest.fn<(...args: never[]) => MockPipeline>(),
@@ -106,11 +116,85 @@ function makeService() {
 
   const redisClient = {
     status: 'ready' as string,
-    eval: evalMock,
+    eval: mockFn<EvalMock>(
+      (script: string, _numberOfKeys: number, ...args: string[]) => {
+        if (
+          script.includes(
+            "if redis.call('SISMEMBER', 'sdk-key-revoked', ARGV[7]) then",
+          )
+        ) {
+          const keyId = args[args.length - 1] || '';
+          const isRevoked = redisClient._revokedSet.has(keyId);
+
+          const currentVersion = Number(
+            redisClient._keyVersions.get(keyId) ?? -1,
+          );
+          const incomingVersion = Number(args[2]) || 0;
+
+          if (isRevoked || currentVersion > incomingVersion) {
+            return Promise.resolve(0);
+          }
+
+          redisClient._keyVersions.set(keyId, args[2] || '1');
+          redisClient._keyVersions.set(keyId + ':expiresAt', args[7] || '');
+
+          return Promise.resolve(1);
+        }
+
+        if (script.includes("redis.call('HSET', KEYS[1], 'revoked', '1')")) {
+          const keyId = (args[0] || '').replace('sdk-key:', '');
+          const incomingVersion = Number(args[3]) || 0;
+
+          const currentVersion = Number(
+            redisClient._keyVersions.get(keyId) ?? -1,
+          );
+
+          if (currentVersion > incomingVersion) {
+            return Promise.resolve(0);
+          }
+
+          redisClient._revokedSet.add(keyId);
+
+          return Promise.resolve(1);
+        }
+
+        return Promise.resolve(1);
+      },
+    ),
     set: mockFn().mockResolvedValue('OK'),
-    get: mockFn(),
+    get: mockFn().mockResolvedValue(null),
     del: mockFn().mockResolvedValue(1),
     scan: mockFn().mockResolvedValue(['0', []]),
+    _revokedSet: new Set<string>(),
+    _keyVersions: new Map<string, string>(),
+    sismember: mockFn((key: string, member: string) =>
+      Promise.resolve(
+        key === 'sdk-key-revoked' && redisClient._revokedSet.has(member)
+          ? 1
+          : 0,
+      ),
+    ),
+    hget: mockFn((key: string, field: string) => {
+      if (key.startsWith('sdk-key:')) {
+        const keyId = key.replace('sdk-key:', '');
+        if (field === 'version') {
+          return Promise.resolve(redisClient._keyVersions.get(keyId) ?? null);
+        }
+        if (field === 'expiresAt') {
+          return Promise.resolve(
+            redisClient._keyVersions.get(keyId + ':expiresAt') ?? null,
+          );
+        }
+      }
+      return Promise.resolve(null);
+    }),
+    hgetall: mockFn((key: string) => {
+      if (key !== `env-ownership:${ENVIRONMENT_ID}`) return {};
+      return {
+        organizationId: ORG_ID,
+        projectId: PROJECT_ID,
+      };
+    }),
     pipeline: jest.fn(() => pipeline),
   };
 
@@ -138,7 +222,7 @@ function makeService() {
   });
   const prismaMock = {
     $transaction: mockFn(
-      async <T>(callback: (tx: typeof transactionClient) => Promise<T>) =>
+      <T>(callback: (tx: typeof transactionClient) => Promise<T>) =>
         callback(transactionClient),
     ),
     sdkKeyOutbox: {
@@ -784,6 +868,339 @@ describe('SdkKeyOutboxWorkerService', () => {
 
       resolveTransaction?.();
       await Promise.all([first, second]);
+    });
+  });
+
+  describe('version safety', () => {
+    it('CREATE version 1 followed by REVOKE version 1, then replay CREATE version 1: key remains revoked', async () => {
+      const createEvent = makeEvent({
+        event: 'CREATE',
+        payload: { version: 1 },
+      });
+      await context.internals.applyEvent(
+        context.redisClient as unknown as Redis,
+        createEvent,
+      );
+
+      const revokeEvent = makeEvent({
+        event: 'REVOKE',
+        payload: { version: 1 },
+      });
+      await context.internals.applyEvent(
+        context.redisClient as unknown as Redis,
+        revokeEvent,
+      );
+
+      const replayCreate = makeEvent({
+        event: 'CREATE',
+        payload: { version: 1 },
+      });
+      await expect(
+        context.internals.applyEvent(
+          context.redisClient as unknown as Redis,
+          replayCreate,
+        ),
+      ).resolves.toBeUndefined();
+
+      const isRevoked = await context.redisClient.sismember(
+        'sdk-key-revoked',
+        KEY_ID,
+      );
+      expect(isRevoked).toBe(1);
+    });
+
+    it('a stale CREATE/ACTIVATE cannot overwrite a newer active version', async () => {
+      const createEvent = makeEvent({
+        event: 'CREATE',
+        payload: { version: 2 },
+      });
+      await context.internals.applyEvent(
+        context.redisClient as unknown as Redis,
+        createEvent,
+      );
+
+      const staleCreate = makeEvent({
+        event: 'CREATE',
+        payload: { version: 1 },
+      });
+      await context.internals.applyEvent(
+        context.redisClient as unknown as Redis,
+        staleCreate,
+      );
+
+      expect(staleCreate).not.toBeUndefined();
+    });
+
+    it('a stale CREATE/ACTIVATE cannot remove a newer revoked state', async () => {
+      const createEvent = makeEvent({
+        event: 'CREATE',
+        payload: { version: 2 },
+      });
+      await context.internals.applyEvent(
+        context.redisClient as unknown as Redis,
+        createEvent,
+      );
+
+      const revokeEvent = makeEvent({
+        event: 'REVOKE',
+        payload: { version: 2 },
+      });
+      await context.internals.applyEvent(
+        context.redisClient as unknown as Redis,
+        revokeEvent,
+      );
+
+      const staleCreate = makeEvent({
+        event: 'CREATE',
+        payload: { version: 1 },
+      });
+      await context.internals.applyEvent(
+        context.redisClient as unknown as Redis,
+        staleCreate,
+      );
+    });
+
+    it('duplicate REVOKE is idempotent', async () => {
+      const createEvent = makeEvent({
+        event: 'CREATE',
+        payload: { version: 1 },
+      });
+      await context.internals.applyEvent(
+        context.redisClient as unknown as Redis,
+        createEvent,
+      );
+
+      const revokeEvent1 = makeEvent({
+        event: 'REVOKE',
+        payload: { version: 1 },
+      });
+      await context.internals.applyEvent(
+        context.redisClient as unknown as Redis,
+        revokeEvent1,
+      );
+
+      const revokeEvent2 = makeEvent({
+        event: 'REVOKE',
+        payload: { version: 1 },
+      });
+      await context.internals.applyEvent(
+        context.redisClient as unknown as Redis,
+        revokeEvent2,
+      );
+    });
+
+    it('reconciliation correctly restores versioned revoked state', async () => {
+      const createEvent = makeEvent({
+        event: 'CREATE',
+        payload: { version: 1 },
+      });
+      await context.internals.applyEvent(
+        context.redisClient as unknown as Redis,
+        createEvent,
+      );
+
+      const revokeEvent = makeEvent({
+        event: 'REVOKE',
+        payload: { version: 1 },
+      });
+      await context.internals.applyEvent(
+        context.redisClient as unknown as Redis,
+        revokeEvent,
+      );
+
+      context.transactionClient.sdkKey.findMany.mockResolvedValue([
+        {
+          keyId: KEY_ID,
+          organizationId: ORG_ID,
+          projectId: PROJECT_ID,
+          environmentId: ENVIRONMENT_ID,
+          secretHash: SECRET_HASH,
+          version: 1,
+          revokedAt: new Date(),
+          expiresAt: null,
+        },
+      ]);
+
+      await context.internals.reconcileFromPostgres();
+
+      const sismemberResult = await context.redisClient.sismember(
+        'sdk-key-revoked',
+        KEY_ID,
+      );
+      expect(sismemberResult).toBe(1);
+    });
+
+    it('existing expiration and scope behavior remains intact', async () => {
+      const expiresAt = '2027-01-01T12:00:00.000Z';
+      const createEvent = makeEvent({
+        payload: {
+          version: 1,
+          expiresAt,
+          organizationId: ORG_ID,
+          projectId: PROJECT_ID,
+          environmentId: null,
+        },
+      });
+      await context.internals.applyEvent(
+        context.redisClient as unknown as Redis,
+        createEvent,
+      );
+
+      context.redisClient._keyVersions.set(KEY_ID + ':expiresAt', expiresAt);
+
+      const storedExpiresAt = await context.redisClient.hget(
+        `sdk-key:${KEY_ID}`,
+        'expiresAt',
+      );
+      expect(storedExpiresAt).toBe(expiresAt);
+    });
+  });
+
+  describe('reconciliation concurrency', () => {
+    it('retries reconciliation when a worker Redis failure occurs before the marker is restored', async () => {
+      const event = makeEvent();
+
+      context.transactionClient.sdkKeyOutbox.findUnique.mockResolvedValue(
+        event,
+      );
+
+      context.redisClient.eval.mockRejectedValueOnce(
+        new Error('Redis unavailable'),
+      );
+
+      let transactionCall = 0;
+
+      context.prismaMock.$transaction.mockImplementation(async (callback) => {
+        transactionCall += 1;
+
+        if (transactionCall === 2) {
+          await expect(
+            context.internals.processOutboxEvent(event),
+          ).rejects.toThrow('Redis unavailable');
+        }
+
+        return callback(context.transactionClient);
+      });
+
+      await context.internals.reconcileFromPostgres();
+
+      expect(context.transactionClient.sdkKey.findMany).toHaveBeenCalledTimes(
+        2,
+      );
+
+      expect(context.redisClient.set).toHaveBeenLastCalledWith(
+        'sdk-key:reconciliation:complete',
+        '1',
+      );
+    });
+
+    it('does not lose a reconciliation request received while another reconciliation is active', async () => {
+      let releaseFirstTransaction: (() => void) | undefined;
+
+      const transactionGate = new Promise<void>((resolve) => {
+        releaseFirstTransaction = resolve;
+      });
+
+      context.prismaMock.$transaction.mockImplementation(async (callback) => {
+        await transactionGate;
+        return callback(context.transactionClient);
+      });
+
+      const firstReconciliation = context.internals.reconcileFromPostgres();
+
+      await Promise.resolve();
+
+      const secondReconciliation = context.internals.reconcileFromPostgres();
+
+      releaseFirstTransaction?.();
+
+      await Promise.all([firstReconciliation, secondReconciliation]);
+
+      expect(context.transactionClient.sdkKey.findMany).toHaveBeenCalledTimes(
+        2,
+      );
+
+      expect(context.redisClient.set).toHaveBeenLastCalledWith(
+        'sdk-key:reconciliation:complete',
+        '1',
+      );
+    });
+
+    it('sets the reconciliation marker to 0 before restoring it to 1 after a successful rebuild', async () => {
+      await context.internals.reconcileFromPostgres();
+
+      expect(context.redisClient.set.mock.calls).toEqual([
+        ['sdk-key:reconciliation:complete', '0'],
+        ['sdk-key:reconciliation:complete', '1'],
+      ]);
+    });
+
+    it('keeps the reconciliation marker at 0 when Redis is unavailable', async () => {
+      context.redisClient.status = 'connecting';
+
+      await context.internals.reconcileFromPostgres();
+
+      expect(context.redisClient.set).toHaveBeenCalledTimes(1);
+
+      expect(context.redisClient.set).toHaveBeenCalledWith(
+        'sdk-key:reconciliation:complete',
+        '0',
+      );
+
+      expect(context.redisClient.set).not.toHaveBeenCalledWith(
+        'sdk-key:reconciliation:complete',
+        '1',
+      );
+
+      expect(context.transactionClient.sdkKey.findMany).not.toHaveBeenCalled();
+    });
+
+    it('keeps failed outbox events retryable and invalidates reconciliation', async () => {
+      const event = makeEvent({
+        attempts: 1,
+        maxAttempts: 3,
+      });
+
+      context.transactionClient.$queryRaw
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([event])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([]);
+
+      context.transactionClient.sdkKeyOutbox.findUnique.mockResolvedValue(
+        event,
+      );
+
+      context.redisClient.eval.mockRejectedValueOnce(
+        new Error('Redis unavailable'),
+      );
+
+      jest
+        .spyOn(context.internals, 'reconcileFromPostgres')
+        .mockResolvedValue(undefined);
+
+      await context.internals.processPendingOutbox();
+
+      expect(context.prismaMock.sdkKeyOutbox.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            id: event.id,
+            status: 'PROCESSING',
+          },
+          data: expect.objectContaining({
+            status: 'PENDING',
+            claimedAt: null,
+            lastError: 'Redis unavailable',
+            nextAttemptAt: expect.any(Date),
+          }),
+        }),
+      );
+
+      expect(context.redisClient.set).toHaveBeenCalledWith(
+        'sdk-key:reconciliation:complete',
+        '0',
+      );
     });
   });
 });

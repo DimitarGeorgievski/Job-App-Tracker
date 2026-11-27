@@ -32,6 +32,7 @@ export class SdkKeyOutboxWorkerService
   private reconciliationTimer: NodeJS.Timeout | undefined;
   private pollInProgress = false;
   private reconciliationInProgress = false;
+  private reconciliationRequested = false;
   private shuttingDown = false;
 
   constructor(
@@ -360,6 +361,11 @@ export class SdkKeyOutboxWorkerService
     const key = `sdk-key:${keyId}`;
 
     const script = `
+      -- If the key is already revoked, do not overwrite it.
+      if redis.call('SISMEMBER', 'sdk-key-revoked', ARGV[7]) then
+        return 0
+      end
+
       local currentVersion = tonumber(
         redis.call('HGET', KEYS[1], 'version') or '-1'
       )
@@ -413,7 +419,11 @@ export class SdkKeyOutboxWorkerService
         return 0
       end
 
-      redis.call('DEL', KEYS[1])
+      -- Preserve the key and mark it as revoked; keep version watermark.
+      -- Do NOT delete the key so that stale CREATE/ACTIVATE events are
+      -- caught by the evaluator's revoked-set check and by the Lua
+      -- version guard below.
+      redis.call('HSET', KEYS[1], 'revoked', '1')
       redis.call('SADD', KEYS[2], ARGV[1])
 
       return 1
@@ -467,14 +477,7 @@ export class SdkKeyOutboxWorkerService
       `SDK key outbox event ${event.id} failed (${permanentlyFailed ? 'permanent' : 'retry scheduled'}): ${message}`,
     );
   }
-
-  private async reconcileFromPostgres(): Promise<void> {
-    if (this.reconciliationInProgress || this.shuttingDown) {
-      return;
-    }
-
-    this.reconciliationInProgress = true;
-
+  private async reconcileOnce(): Promise<void> {
     const redis = this.redisService.getClient();
 
     try {
@@ -586,6 +589,25 @@ export class SdkKeyOutboxWorkerService
       this.logger.error(
         `SDK key Redis reconciliation failed: ${this.errorMessage(error)}`,
       );
+    }
+  }
+  private async reconcileFromPostgres(): Promise<void> {
+    if (this.shuttingDown) {
+      return;
+    }
+
+    if (this.reconciliationInProgress) {
+      this.reconciliationRequested = true;
+      return;
+    }
+
+    this.reconciliationInProgress = true;
+
+    try {
+      do {
+        this.reconciliationRequested = false;
+        await this.reconcileOnce();
+      } while (this.reconciliationRequested && !this.shuttingDown);
     } finally {
       this.reconciliationInProgress = false;
     }

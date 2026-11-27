@@ -106,6 +106,15 @@ export class EvaluatorService {
       }
     }
 
+    const storedVersion = await redis.hget(key, 'version');
+    if (storedVersion === null || storedVersion === '') {
+      throw new UnauthorizedException('SDK key version metadata is missing');
+    }
+
+    if (!Number.isInteger(Number(storedVersion)) || Number(storedVersion) < 1) {
+      throw new UnauthorizedException('SDK key version metadata is invalid');
+    }
+
     const storedOrganizationId =
       (await redis.hget(key, 'organizationId')) ?? '';
     const storedProjectId = (await redis.hget(key, 'projectId')) ?? '';
