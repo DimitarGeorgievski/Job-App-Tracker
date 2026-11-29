@@ -19,6 +19,28 @@ import { MetricsService } from '../platform/metrics/metrics.service';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { APP_ENV } from 'src/platform/config/app-env.token';
 import { AppEnv } from 'src/platform/config/env.schema';
+import {
+  generateAuthEvent,
+  SdkAuthenticationReason,
+} from './evaluator-auth-event';
+
+type ResolvedSdkKey = {
+  organizationId: string;
+};
+
+type ResolvedSdkKeyForAuthentication = ResolvedSdkKey & {
+  keyVersion: number;
+};
+
+class SdkAuthenticationFailure extends Error {
+  constructor(
+    readonly reason: SdkAuthenticationReason,
+    readonly originalError: unknown,
+  ) {
+    super('SDK authentication failed');
+    this.name = 'SdkAuthenticationFailure';
+  }
+}
 
 @Injectable()
 export class EvaluatorService {
@@ -37,180 +59,248 @@ export class EvaluatorService {
     return key ?? null;
   }
 
-  private async isReconciliationComplete(): Promise<boolean> {
-    const redis = this.redisService.getClient();
-    if (redis.status !== 'ready') return false;
+  private throwAuthenticationFailure(
+    reason: SdkAuthenticationReason,
+    error: unknown,
+  ): never {
+    throw new SdkAuthenticationFailure(reason, error);
+  }
 
-    return (await redis.get('sdk-key:reconciliation:complete')) === '1';
+  private async executeRedisOperation<T>(
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await operation();
+    } catch (error) {
+      this.throwAuthenticationFailure(
+        SdkAuthenticationReason.AUTHENTICATION_UNAVAILABLE,
+        error,
+      );
+    }
+  }
+
+  private generateAuthEventSafely(
+    keyId: string | null,
+    organizationId: string | null,
+    success: boolean,
+    reason: SdkAuthenticationReason | null,
+  ): void {
+    try {
+      generateAuthEvent(keyId, organizationId, success, reason);
+    } catch {
+      return;
+    }
   }
 
   async resolveSdkKey(
     keyId: string,
     secret: string,
     envId: string,
-  ): Promise<void> {
-    const redis = this.redisService.getClient();
+  ): Promise<ResolvedSdkKey> {
+    try {
+      const resolved = await this.resolveSdkKeyForAuthentication(
+        keyId,
+        secret,
+        envId,
+      );
 
-    if (redis.status !== 'ready') {
-      throw new ServiceUnavailableException('Redis is not ready');
+      return { organizationId: resolved.organizationId };
+    } catch (error) {
+      if (error instanceof SdkAuthenticationFailure) {
+        throw error.originalError;
+      }
+
+      throw error;
     }
+  }
 
-    if (!(await this.isReconciliationComplete())) {
-      throw new ServiceUnavailableException(
-        'SDK key reconciliation is incomplete',
+  private async resolveSdkKeyForAuthentication(
+    keyId: string,
+    secret: string,
+    envId: string,
+  ): Promise<ResolvedSdkKeyForAuthentication> {
+    let redis: ReturnType<RedisService['getClient']>;
+
+    try {
+      redis = this.redisService.getClient();
+    } catch (error) {
+      this.throwAuthenticationFailure(
+        SdkAuthenticationReason.AUTHENTICATION_UNAVAILABLE,
+        error,
       );
     }
 
-    if ((await redis.sismember('sdk-key-revoked', keyId)) === 1) {
-      throw new UnauthorizedException('SDK key has been revoked');
+    if (redis.status !== 'ready') {
+      this.throwAuthenticationFailure(
+        SdkAuthenticationReason.AUTHENTICATION_UNAVAILABLE,
+        new ServiceUnavailableException('Redis is not ready'),
+      );
+    }
+
+    const reconciliationComplete = await this.executeRedisOperation(() =>
+      redis.get('sdk-key:reconciliation:complete'),
+    );
+
+    if (reconciliationComplete !== '1') {
+      this.throwAuthenticationFailure(
+        SdkAuthenticationReason.AUTHENTICATION_UNAVAILABLE,
+        new ServiceUnavailableException('SDK key reconciliation is incomplete'),
+      );
+    }
+
+    const isRevoked = await this.executeRedisOperation(() =>
+      redis.sismember('sdk-key-revoked', keyId),
+    );
+
+    if (isRevoked === 1) {
+      this.throwAuthenticationFailure(
+        SdkAuthenticationReason.KEY_REVOKED,
+        new UnauthorizedException('SDK key has been revoked'),
+      );
     }
 
     const key = `sdk-key:${keyId}`;
-    const storedSecretHash = await redis.hget(key, 'secretHash');
+    const storedSecretHash = await this.executeRedisOperation(() =>
+      redis.hget(key, 'secretHash'),
+    );
 
     if (!storedSecretHash) {
-      throw new UnauthorizedException('SDK key not found in Redis');
+      this.throwAuthenticationFailure(
+        SdkAuthenticationReason.KEY_NOT_FOUND,
+        new UnauthorizedException('SDK key not found in Redis'),
+      );
     }
 
     if (!/^[0-9a-f]{64}$/i.test(storedSecretHash)) {
-      throw new UnauthorizedException('SDK key stored hash is malformed');
+      this.throwAuthenticationFailure(
+        SdkAuthenticationReason.INVALID_METADATA,
+        new UnauthorizedException('SDK key stored hash is malformed'),
+      );
     }
 
     const computedHash = createHmac('sha256', this.env.SDK_KEY_PEPPER)
       .update(secret)
       .digest();
-
     const storedHashBuffer = Buffer.from(storedSecretHash, 'hex');
 
     if (
       storedHashBuffer.length !== computedHash.length ||
       !timingSafeEqual(computedHash, storedHashBuffer)
     ) {
-      throw new UnauthorizedException(
-        'SDK key secret does not match stored hash',
+      this.throwAuthenticationFailure(
+        SdkAuthenticationReason.INVALID_SECRET,
+        new UnauthorizedException('SDK key secret does not match stored hash'),
       );
     }
 
-    const storedExpiresAt = await redis.hget(key, 'expiresAt');
+    const storedExpiresAt = await this.executeRedisOperation(() =>
+      redis.hget(key, 'expiresAt'),
+    );
+
     if (storedExpiresAt) {
       const expirationTime = Date.parse(storedExpiresAt);
 
       if (Number.isNaN(expirationTime)) {
-        throw new ServiceUnavailableException(
-          'SDK key expiration metadata is invalid',
+        this.throwAuthenticationFailure(
+          SdkAuthenticationReason.INVALID_METADATA,
+          new ServiceUnavailableException(
+            'SDK key expiration metadata is invalid',
+          ),
         );
       }
 
       if (expirationTime <= Date.now()) {
-        throw new UnauthorizedException('SDK key has expired');
+        this.throwAuthenticationFailure(
+          SdkAuthenticationReason.KEY_EXPIRED,
+          new UnauthorizedException('SDK key has expired'),
+        );
       }
     }
 
-    const storedVersion = await redis.hget(key, 'version');
-    if (storedVersion === null || storedVersion === '') {
-      throw new UnauthorizedException('SDK key version metadata is missing');
-    }
-
-    if (!Number.isInteger(Number(storedVersion)) || Number(storedVersion) < 1) {
-      throw new UnauthorizedException('SDK key version metadata is invalid');
-    }
-
-    const storedOrganizationId =
-      (await redis.hget(key, 'organizationId')) ?? '';
-    const storedProjectId = (await redis.hget(key, 'projectId')) ?? '';
-    const storedEnvironmentId = (await redis.hget(key, 'environmentId')) ?? '';
-
-    const isOrganizationScoped =
-      storedProjectId === '' && storedEnvironmentId === '';
-
-    const isProjectScoped =
-      storedProjectId !== '' && storedEnvironmentId === '';
-
-    const isEnvironmentScoped =
-      storedProjectId !== '' && storedEnvironmentId !== '';
+    const storedVersion = await this.executeRedisOperation(() =>
+      redis.hget(key, 'version'),
+    );
 
     if (
-      storedOrganizationId === '' ||
+      storedVersion === null ||
+      storedVersion === '' ||
+      !/^[0-9]+$/.test(storedVersion)
+    ) {
+      this.throwAuthenticationFailure(
+        SdkAuthenticationReason.INVALID_METADATA,
+        new UnauthorizedException(
+          'SDK key version metadata is missing or invalid',
+        ),
+      );
+    }
+
+    const keyVersion = Number(storedVersion);
+
+    if (!Number.isSafeInteger(keyVersion) || keyVersion < 1) {
+      this.throwAuthenticationFailure(
+        SdkAuthenticationReason.INVALID_METADATA,
+        new UnauthorizedException('SDK key version metadata is invalid'),
+      );
+    }
+
+    const [storedOrganizationId, storedProjectId, storedEnvironmentId] =
+      await Promise.all([
+        this.executeRedisOperation(() => redis.hget(key, 'organizationId')),
+        this.executeRedisOperation(() => redis.hget(key, 'projectId')),
+        this.executeRedisOperation(() => redis.hget(key, 'environmentId')),
+      ]);
+
+    const organizationId = storedOrganizationId ?? '';
+    const projectId = storedProjectId ?? '';
+    const environmentId = storedEnvironmentId ?? '';
+
+    const isOrganizationScoped = projectId === '' && environmentId === '';
+    const isProjectScoped = projectId !== '' && environmentId === '';
+    const isEnvironmentScoped = projectId !== '' && environmentId !== '';
+
+    if (
+      organizationId === '' ||
       (!isOrganizationScoped && !isProjectScoped && !isEnvironmentScoped)
     ) {
-      throw new ServiceUnavailableException(
-        'SDK key scope metadata is missing or malformed',
+      this.throwAuthenticationFailure(
+        SdkAuthenticationReason.INVALID_METADATA,
+        new ServiceUnavailableException(
+          'SDK key scope metadata is missing or malformed',
+        ),
       );
     }
 
-    if (storedEnvironmentId !== '' && storedProjectId === '') {
-      throw new ServiceUnavailableException(
-        'SDK key environment scope metadata is malformed',
-      );
-    }
-
-    const envOwnership = await redis.hgetall(`env-ownership:${envId}`);
-
-    if (
-      envOwnership.organizationId === undefined ||
-      envOwnership.organizationId === '' ||
-      envOwnership.projectId === undefined ||
-      envOwnership.projectId === ''
-    ) {
-      throw new ServiceUnavailableException(
-        'Environment ownership metadata is missing or malformed',
-      );
-    }
-
-    const envOrganizationId = envOwnership.organizationId;
-    const envProjectId = envOwnership.projectId;
-
-    if (isOrganizationScoped) {
-      if (envOrganizationId !== storedOrganizationId) {
-        throw new ForbiddenException(
-          'SDK key organization does not match environment organization',
-        );
-      }
-
-      return;
-    }
-
-    if (isProjectScoped) {
-      if (envOrganizationId !== storedOrganizationId) {
-        throw new ForbiddenException(
-          'SDK key organization does not match environment organization',
-        );
-      }
-
-      if (envProjectId !== storedProjectId) {
-        throw new ForbiddenException(
-          'SDK key project does not match environment project',
-        );
-      }
-
-      return;
-    }
-
-    if (isEnvironmentScoped) {
-      if (storedEnvironmentId !== envId) {
-        throw new ForbiddenException(
-          'SDK key environment does not match requested environment',
-        );
-      }
-
-      if (envOrganizationId !== storedOrganizationId) {
-        throw new ForbiddenException(
-          'SDK key organization does not match environment organization',
-        );
-      }
-
-      if (envProjectId !== storedProjectId) {
-        throw new ForbiddenException(
-          'SDK key project does not match environment project',
-        );
-      }
-
-      return;
-    }
-
-    throw new ServiceUnavailableException(
-      'SDK key scope metadata is missing or malformed',
+    const envOwnership = await this.executeRedisOperation(() =>
+      redis.hgetall(`env-ownership:${envId}`),
     );
+
+    if (!envOwnership.organizationId || !envOwnership.projectId) {
+      this.throwAuthenticationFailure(
+        SdkAuthenticationReason.INVALID_METADATA,
+        new ServiceUnavailableException(
+          'Environment ownership metadata is missing or malformed',
+        ),
+      );
+    }
+
+    const ownershipMatches =
+      envOwnership.organizationId === organizationId &&
+      (isOrganizationScoped || envOwnership.projectId === projectId) &&
+      (!isEnvironmentScoped || environmentId === envId);
+
+    if (!ownershipMatches) {
+      this.throwAuthenticationFailure(
+        SdkAuthenticationReason.INVALID_METADATA,
+        new ForbiddenException(
+          'SDK key scope does not match environment ownership',
+        ),
+      );
+    }
+
+    return {
+      organizationId,
+      keyVersion,
+    };
   }
 
   async evaluate(
@@ -251,6 +341,7 @@ export class EvaluatorService {
       this.metricsService.recordEvaluationDuration('evaluator', duration);
     }
   }
+
   private parseSdkKeyAuthorization(authorization: string | undefined): {
     keyId: string;
     secret: string;
@@ -261,7 +352,7 @@ export class EvaluatorService {
       );
     }
 
-    const credentials = authorization.replace('SdkKey ', '');
+    const credentials = authorization.slice('SdkKey '.length);
     const colonIndex = credentials.indexOf(':');
 
     if (colonIndex < 1 || colonIndex === credentials.length - 1) {
@@ -280,22 +371,75 @@ export class EvaluatorService {
     return { keyId, secret };
   }
 
+  private extractKeyIdFromMalformedAuth(
+    authorization: string | undefined,
+  ): string | null {
+    if (!authorization || !authorization.startsWith('SdkKey ')) {
+      return null;
+    }
+
+    const credentials = authorization.slice('SdkKey '.length);
+    const colonIndex = credentials.indexOf(':');
+
+    if (colonIndex < 0) {
+      return null;
+    }
+
+    const potentialKeyId = credentials.slice(0, colonIndex);
+
+    return /^sk_[0-9a-f]{32}$/.test(potentialKeyId) ? potentialKeyId : null;
+  }
+
   async evaluateAuthenticated(
     flagKey: string,
     context: EvaluationContext,
     envId: string,
     authorization: string | undefined,
   ): Promise<EvaluationResult> {
-    const credentials = this.parseSdkKeyAuthorization(authorization);
+    let credentials: { keyId: string; secret: string };
 
-    await this.resolveSdkKey(credentials.keyId, credentials.secret, envId);
-
-    const redis = this.redisService.getClient();
-    const key = `sdk-key:${credentials.keyId}`;
-    const storedVersion = await redis.hget(key, 'version');
-    if (storedVersion) {
-      context['keyVersion'] = Number(storedVersion);
+    try {
+      credentials = this.parseSdkKeyAuthorization(authorization);
+    } catch (error) {
+      this.generateAuthEventSafely(
+        this.extractKeyIdFromMalformedAuth(authorization),
+        null,
+        false,
+        SdkAuthenticationReason.INVALID_FORMAT,
+      );
+      throw error;
     }
+
+    let resolved: ResolvedSdkKeyForAuthentication;
+
+    try {
+      resolved = await this.resolveSdkKeyForAuthentication(
+        credentials.keyId,
+        credentials.secret,
+        envId,
+      );
+    } catch (error) {
+      if (error instanceof SdkAuthenticationFailure) {
+        this.generateAuthEventSafely(
+          credentials.keyId,
+          null,
+          false,
+          error.reason,
+        );
+        throw error.originalError;
+      }
+
+      throw error;
+    }
+
+    this.generateAuthEventSafely(
+      credentials.keyId,
+      resolved.organizationId,
+      true,
+      null,
+    );
+
+    context['keyVersion'] = resolved.keyVersion;
     return this.evaluate(flagKey, context, envId);
   }
 }

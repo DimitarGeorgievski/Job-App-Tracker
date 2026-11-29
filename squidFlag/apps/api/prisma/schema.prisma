@@ -35,6 +35,16 @@ enum PublishedSnapshotStatus {
   FAILED
 }
 
+enum SdkAuthenticationReason {
+  INVALID_FORMAT
+  KEY_NOT_FOUND
+  INVALID_SECRET
+  KEY_REVOKED
+  KEY_EXPIRED
+  INVALID_METADATA
+  AUTHENTICATION_UNAVAILABLE
+}
+
 model User {
   id               String              @id @default(uuid(7)) @db.Uuid
   email            String              @unique
@@ -209,6 +219,21 @@ model SdkKey {
   createdBy       User           @relation(fields: [createdByUserId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "SdkKeyCreatedBy")
 
   @@map("SdkKey")
+}
+
+model SdkAuthenticationLog {
+  id             String                   @id @default(uuid(7)) @db.Uuid
+  eventId        String                   @unique
+  keyId          String?
+  organizationId String?                  @db.Uuid
+  success        Boolean
+  reason         SdkAuthenticationReason?
+  createdAt      DateTime                 @default(now()) @db.Timestamptz(3)
+
+  @@index([keyId, createdAt(sort: Desc)])
+  @@index([organizationId, createdAt(sort: Desc)])
+  @@index([success, createdAt(sort: Desc)])
+  @@map("SdkAuthenticationLog")
 }
 
 model PublishedSnapshot {

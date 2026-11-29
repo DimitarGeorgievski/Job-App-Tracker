@@ -210,7 +210,7 @@ describe('EvaluatorService SDK key resolution', () => {
 
       await expect(
         service.resolveSdkKey(SDK_KEY_ID, VALID_SECRET, ENV_ID),
-      ).resolves.toBeUndefined();
+      ).resolves.toEqual({ organizationId: ORGANIZATION_ID });
     });
     it('accepts a key without an expiration date', async () => {
       const { service } = makeService({
@@ -224,7 +224,7 @@ describe('EvaluatorService SDK key resolution', () => {
 
       await expect(
         service.resolveSdkKey(SDK_KEY_ID, VALID_SECRET, ENV_ID),
-      ).resolves.toBeUndefined();
+      ).resolves.toEqual({ organizationId: ORGANIZATION_ID });
     });
 
     it('accepts a key with a future expiration date', async () => {
@@ -239,7 +239,7 @@ describe('EvaluatorService SDK key resolution', () => {
 
       await expect(
         service.resolveSdkKey(SDK_KEY_ID, VALID_SECRET, ENV_ID),
-      ).resolves.toBeUndefined();
+      ).resolves.toEqual({ organizationId: ORGANIZATION_ID });
     });
 
     it('rejects an expired SDK key', async () => {
@@ -346,7 +346,7 @@ describe('EvaluatorService SDK key resolution', () => {
 
       await expect(
         service.resolveSdkKey(SDK_KEY_ID, VALID_SECRET, ENV_ID),
-      ).resolves.toBeUndefined();
+      ).resolves.toEqual({ organizationId: ORGANIZATION_ID });
     });
 
     it('rejects a secret that does not match the stored hash', async () => {
@@ -450,7 +450,7 @@ describe('EvaluatorService SDK key resolution', () => {
 
       await expect(
         service.resolveSdkKey(SDK_KEY_ID, VALID_SECRET, ENV_ID),
-      ).resolves.toBeUndefined();
+      ).resolves.toEqual({ organizationId: ORGANIZATION_ID });
     });
 
     it('rejects project-scoped key from another project in the same organization', async () => {
@@ -497,7 +497,7 @@ describe('EvaluatorService SDK key resolution', () => {
 
       await expect(
         service.resolveSdkKey(SDK_KEY_ID, VALID_SECRET, ENV_ID),
-      ).resolves.toBeUndefined();
+      ).resolves.toEqual({ organizationId: ORGANIZATION_ID });
     });
 
     it('rejects environment-scoped key with mismatched environment', async () => {
