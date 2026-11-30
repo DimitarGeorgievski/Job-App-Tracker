@@ -16,6 +16,7 @@ import { type RedisService } from 'src/platform/redis/redis.service';
 import { type R2Service } from 'src/platform/storage/r2/r2.service';
 import { MetricsService } from 'src/platform/metrics/metrics.service';
 import { type AppEnv } from 'src/platform/config/env.schema';
+import { type AuthEventPublisher } from 'src/evaluator/auth-event-publisher';
 
 const ENV_ID = '01934f2a-7b3c-7abc-8def-0123456789ab';
 const STORAGE_KEY = `snapshots/${ENV_ID}/1.json`;
@@ -91,11 +92,16 @@ describe('EvaluatorService', () => {
       getObject: jest.fn<R2Service['getObject']>(),
     };
 
+    const authEventPublisher = {
+      publish: jest.fn(),
+    } as unknown as AuthEventPublisher;
+
     service = new EvaluatorService(
       redisService,
       r2Service as unknown as R2Service,
       metricsService,
       mockEnv,
+      authEventPublisher,
     );
   });
 

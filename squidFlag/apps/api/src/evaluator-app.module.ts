@@ -11,6 +11,7 @@ import { HealthService } from './platform/health/health.service';
 import { HealthController } from './platform/health/health.controller';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
+import { AuthEventPublisher } from './evaluator/auth-event-publisher';
 import { MetricsModule } from './platform/metrics/metrics.module';
 
 @Module({})
@@ -30,6 +31,7 @@ export class EvaluatorAppModule {
         HealthService,
         EvaluatorService,
         R2Service,
+        AuthEventPublisher,
       ],
     };
   }

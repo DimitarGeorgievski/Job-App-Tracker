@@ -23,6 +23,8 @@ import {
   generateAuthEvent,
   SdkAuthenticationReason,
 } from './evaluator-auth-event';
+import { AuthEventPublisher } from './auth-event-publisher';
+import { type AuthEvent } from './types/auth-event.type';
 
 type ResolvedSdkKey = {
   organizationId: string;
@@ -49,6 +51,7 @@ export class EvaluatorService {
     private readonly r2Service: R2Service,
     private readonly metricsService: MetricsService,
     @Inject(APP_ENV) private readonly env: AppEnv,
+    private readonly authEventPublisher: AuthEventPublisher,
   ) {}
 
   private async getActiveSnapshotKey(envId: string): Promise<string | null> {
@@ -86,7 +89,13 @@ export class EvaluatorService {
     reason: SdkAuthenticationReason | null,
   ): void {
     try {
-      generateAuthEvent(keyId, organizationId, success, reason);
+      const event: AuthEvent = generateAuthEvent(
+        keyId,
+        organizationId,
+        success,
+        reason,
+      );
+      this.authEventPublisher.publish(event);
     } catch {
       return;
     }

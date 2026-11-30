@@ -10,6 +10,7 @@ import { type RedisService } from 'src/platform/redis/redis.service';
 import { type R2Service } from 'src/platform/storage/r2/r2.service';
 import { type MetricsService } from 'src/platform/metrics/metrics.service';
 import { type AppEnv } from 'src/platform/config/env.schema';
+import { type AuthEventPublisher } from 'src/evaluator/auth-event-publisher';
 
 const ENV_ID = '01934f2a-7b3c-7abc-8def-0123456789ab';
 const PROJECT_ID = '01934f2a-7b3c-7abc-8def-0123456789ac';
@@ -85,11 +86,16 @@ function makeService(
     getClient: () => redisClient,
   } as unknown as RedisService;
 
+  const authEventPublisher = {
+    publish: jest.fn(),
+  } as unknown as AuthEventPublisher;
+
   const service = new EvaluatorService(
     redisService,
     {} as R2Service,
     {} as MetricsService,
     mockEnv,
+    authEventPublisher,
   );
 
   const eventSpy = jest.spyOn(
