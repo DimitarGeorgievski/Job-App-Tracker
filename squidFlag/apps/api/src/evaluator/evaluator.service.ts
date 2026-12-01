@@ -20,11 +20,11 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { APP_ENV } from 'src/platform/config/app-env.token';
 import { AppEnv } from 'src/platform/config/env.schema';
 import {
+  AuthEvent,
   generateAuthEvent,
   SdkAuthenticationReason,
 } from './evaluator-auth-event';
 import { AuthEventPublisher } from './auth-event-publisher';
-import { type AuthEvent } from './types/auth-event.type';
 
 type ResolvedSdkKey = {
   organizationId: string;

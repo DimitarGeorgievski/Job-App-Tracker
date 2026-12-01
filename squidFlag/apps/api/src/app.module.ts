@@ -14,6 +14,7 @@ import { AuthModule } from './auth/auth.module';
 import { OrgModule } from './org/org.module';
 import { EnvModule } from './environment/env.module';
 import { FlagModule } from './flag/flag.module';
+import { AuthEventConsumer } from './evaluator/auth-event-consumer';
 
 @Module({})
 export class AppModule {
@@ -35,6 +36,7 @@ export class AppModule {
         { provide: APP_ENV, useValue: config },
         AppService,
         HealthService,
+        AuthEventConsumer,
       ],
     };
   }

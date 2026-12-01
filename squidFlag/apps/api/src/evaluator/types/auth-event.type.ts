@@ -1,10 +1,20 @@
-import { type SdkAuthenticationReason } from '../evaluator-auth-event';
+import type { AuthEvent } from '../evaluator-auth-event';
 
-export interface AuthEvent {
-  eventId: string;
-  keyId: string | null;
-  organizationId: string | null;
-  success: boolean;
-  reason: SdkAuthenticationReason | null;
-  createdAt: string;
+export type RedisStreamMessage = [string, string[] | null];
+
+export type RedisStreamResponse = [string, RedisStreamMessage[]][];
+
+export interface RedisAutoClaimResponse {
+  nextCursor: string;
+  messages: RedisStreamMessage[];
+}
+
+export interface ConsumedAuthEvent {
+  messageId: string;
+  event: AuthEvent;
+}
+
+export interface ReclaimedAuthEvents {
+  events: ConsumedAuthEvent[];
+  nextCursor: string;
 }
