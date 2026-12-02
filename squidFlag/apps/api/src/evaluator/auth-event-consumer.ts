@@ -16,16 +16,44 @@ import {
 import type {
   ConsumedAuthEvent,
   ReclaimedAuthEvents,
-  RedisAutoClaimResponse,
-  RedisStreamMessage,
   RedisStreamResponse,
 } from './types/auth-event.type';
 
 const CONSUMER_GROUP = 'sdk-auth-log-workers';
 const STREAM_NAME = 'sdk-key-auth-events';
+const DLQ_STREAM_NAME = 'sdk-key-auth-events-dlq';
 const CONSUMER_BATCH_SIZE = 10;
 const CONSUMER_BLOCK_MS = 5000;
 const MIN_IDLE_TIME_MS = 10000;
+
+const QUARANTINE_LUA_SCRIPT = `
+local dlq_stream = KEYS[1]
+local source_stream = KEYS[2]
+local consumer_group = ARGV[1]
+local message_id = ARGV[2]
+local source = ARGV[3]
+local quarantined_at = ARGV[4]
+local reason = ARGV[5]
+local original_fields = ARGV[6]
+
+-- Validate arguments
+if not original_fields or #original_fields == 0 then
+  error('original_fields must not be empty')
+end
+
+-- Atomically XADD to DLQ with all metadata and original fields
+local dlq_id = redis.call('XADD', dlq_stream, '*',
+  'source', source,
+  'messageId', message_id,
+  'quarantinedAt', quarantined_at,
+  'reason', reason,
+  'originalFields', original_fields)
+
+-- Atomically XACK the original message
+local ack_result = redis.call('XACK', source_stream, consumer_group, message_id)
+
+return { dlq_id, ack_result }
+`;
 
 @Injectable()
 export class AuthEventConsumer implements OnModuleInit, OnModuleDestroy {
@@ -76,7 +104,9 @@ export class AuthEventConsumer implements OnModuleInit, OnModuleDestroy {
       return [];
     }
 
-    return this.parseStreamResponse(response);
+    const events = await this.parseStreamResponse(response);
+
+    return events;
   }
 
   async reclaimAbandonedEvents(cursor = '0-0'): Promise<ReclaimedAuthEvents> {
@@ -101,6 +131,9 @@ export class AuthEventConsumer implements OnModuleInit, OnModuleDestroy {
         this.logger.warn(
           `Stream message ${messageId} does not contain an event payload`,
         );
+        if (fields) {
+          await this.quarantineMessage(messageId, fields, 'invalid event');
+        }
         continue;
       }
 
@@ -110,6 +143,9 @@ export class AuthEventConsumer implements OnModuleInit, OnModuleDestroy {
         this.logger.warn(
           `Stream message ${messageId} contains an invalid auth event`,
         );
+        if (fields) {
+          await this.quarantineMessage(messageId, fields, 'invalid event');
+        }
         continue;
       }
 
@@ -120,6 +156,65 @@ export class AuthEventConsumer implements OnModuleInit, OnModuleDestroy {
       events,
       nextCursor: claimed.nextCursor,
     };
+  }
+
+  async quarantineMessage(
+    messageId: string,
+    fields: string[],
+    reason: string,
+  ): Promise<{ dlqId: string; ackResult: number }> {
+    const quarantinedAt = new Date().toISOString();
+    const source = STREAM_NAME;
+    const originalFields = JSON.stringify(fields);
+
+    try {
+      const result = (await this.client.eval(
+        QUARANTINE_LUA_SCRIPT,
+        2,
+        DLQ_STREAM_NAME,
+        STREAM_NAME,
+        CONSUMER_GROUP,
+        messageId,
+        source,
+        quarantinedAt,
+        reason,
+        originalFields,
+      )) as [string, number];
+
+      return {
+        dlqId: result[0],
+        ackResult: result[1],
+      };
+    } catch (error) {
+      this.logger.error(
+        `Failed to quarantine message ${messageId} atomically: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      throw error;
+    }
+  }
+
+  async acknowledgeMessage(messageId: string): Promise<void> {
+    try {
+      const result = await this.client.xack(
+        STREAM_NAME,
+        CONSUMER_GROUP,
+        messageId,
+      );
+      if (result === 0) {
+        this.logger.warn(
+          `XACK returned 0 for message ${messageId}; message may already be acknowledged`,
+        );
+      }
+    } catch (error) {
+      this.logger.error(
+        `XACK failed for message ${messageId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      throw error;
+    }
   }
 
   private async ensureConsumerGroup(): Promise<void> {
@@ -146,45 +241,65 @@ export class AuthEventConsumer implements OnModuleInit, OnModuleDestroy {
       throw error;
     }
   }
-  private parseAutoClaimResponse(response: unknown): RedisAutoClaimResponse {
+
+  private parseAutoClaimResponse(response: unknown): {
+    nextCursor: string;
+    messages: [string, string[] | null][];
+  } {
     if (!Array.isArray(response) || response.length < 2) {
       throw new Error('Invalid XAUTOCLAIM response');
     }
 
     const nextCursor: unknown = response[0];
-    const rawMessages: unknown = response[1];
 
-    if (typeof nextCursor !== 'string' || !Array.isArray(rawMessages)) {
+    if (typeof nextCursor !== 'string') {
       throw new Error('Invalid XAUTOCLAIM response structure');
     }
 
-    const messages: RedisStreamMessage[] = [];
+    const nextCursorString: string = String(nextCursor);
 
-    for (const entry of rawMessages as unknown[]) {
-      if (!Array.isArray(entry) || entry.length !== 2) {
-        throw new Error('Invalid XAUTOCLAIM message structure');
-      }
+    let rawMessages: unknown[];
 
-      const messageId: unknown = entry[0];
-      const fields: unknown = entry[1];
+    if (response.length >= 3 && Array.isArray(response[2])) {
+      rawMessages = response[1] as unknown[];
+    } else if (Array.isArray(response[1])) {
+      rawMessages = response[1] as unknown[];
+    } else {
+      throw new Error('Invalid XAUTOCLAIM response structure');
+    }
 
+    const messages: [string, string[] | null][] = [];
+
+    for (const entry of rawMessages) {
       if (
-        typeof messageId !== 'string' ||
-        (fields !== null &&
-          (!Array.isArray(fields) ||
-            !fields.every((field: unknown) => typeof field === 'string')))
+        !Array.isArray(entry) ||
+        entry.length !== 2 ||
+        typeof entry[0] !== 'string'
       ) {
         throw new Error('Invalid XAUTOCLAIM message structure');
       }
 
-      messages.push([messageId, fields]);
+      if (entry[1] === null || entry[1] === undefined) {
+        continue;
+      }
+
+      if (!Array.isArray(entry[1])) {
+        throw new Error('Invalid XAUTOCLAIM message structure');
+      }
+
+      if (!entry[1].every((field) => typeof field === 'string')) {
+        throw new Error('Invalid XAUTOCLAIM message structure');
+      }
+
+      messages.push([entry[0], entry[1]]);
     }
 
-    return { nextCursor, messages };
+    return { nextCursor: nextCursorString, messages };
   }
-  private parseStreamResponse(
+
+  private async parseStreamResponse(
     response: RedisStreamResponse,
-  ): ConsumedAuthEvent[] {
+  ): Promise<ConsumedAuthEvent[]> {
     const events: ConsumedAuthEvent[] = [];
 
     for (const [, messages] of response) {
@@ -192,18 +307,18 @@ export class AuthEventConsumer implements OnModuleInit, OnModuleDestroy {
         const serializedEvent = this.getEventPayload(fields);
 
         if (!serializedEvent) {
-          this.logger.warn(
-            `Stream message ${messageId} does not contain an event payload`,
-          );
+          if (fields) {
+            await this.quarantineMessage(messageId, fields, 'invalid event');
+          }
           continue;
         }
 
         const event = this.parseAuthEvent(serializedEvent);
 
         if (!event) {
-          this.logger.warn(
-            `Stream message ${messageId} contains an invalid auth event`,
-          );
+          if (fields) {
+            await this.quarantineMessage(messageId, fields, 'invalid event');
+          }
           continue;
         }
 

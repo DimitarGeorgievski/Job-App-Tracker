@@ -58,6 +58,7 @@ const mockRedisClient = {
   call: jest.fn<(...args: string[]) => Promise<unknown>>(),
   quit: jest.fn<() => Promise<'OK'>>(),
   disconnect: jest.fn<() => void>(),
+  eval: jest.fn<(...args: unknown[]) => Promise<[string, number]>>(),
 };
 
 function serializeEvent(
@@ -82,7 +83,7 @@ describe('AuthEventConsumer', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-
+    mockRedisClient.eval.mockResolvedValue(['dlq-1', 1]);
     mockRedisClient.status = 'ready';
     mockRedisClient.connect.mockResolvedValue('OK');
     mockRedisClient.xgroup.mockResolvedValue('OK');

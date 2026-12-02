@@ -545,7 +545,6 @@ describe('SdkKeyService', () => {
     });
 
     it('still returns the replacement when Redis synchronization fails', async () => {
-      // Redis unavailability is handled by the outbox worker, not the service
       const result = await context.service.rotateKey(currentKey.keyId, USER_ID);
 
       expect(result.newVersion).toBe(5);
@@ -667,7 +666,6 @@ describe('SdkKeyService', () => {
     });
 
     it('returns success true when Redis synchronization fails because the outbox is persisted', async () => {
-      // Redis unavailability is handled by the outbox worker, not the service
       const result = await context.service.revokeKey(activeKey.keyId, USER_ID);
 
       expect(result).toEqual({ success: true });

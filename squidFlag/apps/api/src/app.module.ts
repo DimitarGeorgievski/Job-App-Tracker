@@ -15,6 +15,8 @@ import { OrgModule } from './org/org.module';
 import { EnvModule } from './environment/env.module';
 import { FlagModule } from './flag/flag.module';
 import { AuthEventConsumer } from './evaluator/auth-event-consumer';
+import { AuthEventPersistenceService } from './evaluator/auth-event-persistence.service';
+import { AuthEventWorker } from './evaluator/auth-event-worker.service';
 
 @Module({})
 export class AppModule {
@@ -25,18 +27,25 @@ export class AppModule {
       imports: [
         LoggerModule.forRoot(createPinoConfig(config)),
         RedisModule.register(config),
-        PrismaModule.register(config),
-        R2Module.register(config),
         ...(isEvaluator
           ? []
-          : [OrgModule, EnvModule, AuthModule.register(config), FlagModule]),
+          : [
+              PrismaModule.register(config),
+              OrgModule,
+              EnvModule,
+              AuthModule.register(config),
+              FlagModule,
+            ]),
+        R2Module.register(config),
       ],
       controllers: [AppController, HealthController],
       providers: [
         { provide: APP_ENV, useValue: config },
         AppService,
         HealthService,
-        AuthEventConsumer,
+        ...(isEvaluator
+          ? []
+          : [AuthEventConsumer, AuthEventPersistenceService, AuthEventWorker]),
       ],
     };
   }
