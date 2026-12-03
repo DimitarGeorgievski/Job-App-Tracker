@@ -25,6 +25,7 @@ const DLQ_STREAM_NAME = 'sdk-key-auth-events-dlq';
 const CONSUMER_BATCH_SIZE = 10;
 const CONSUMER_BLOCK_MS = 5000;
 const MIN_IDLE_TIME_MS = 10000;
+const MAX_RETRIES = 5;
 
 const QUARANTINE_LUA_SCRIPT = `
 local dlq_stream = KEYS[1]
@@ -123,8 +124,37 @@ export class AuthEventConsumer implements OnModuleInit, OnModuleDestroy {
 
     const claimed = this.parseAutoClaimResponse(response);
     const events: ConsumedAuthEvent[] = [];
+    const quarantined: { messageId: string; reason: string }[] = [];
 
     for (const [messageId, fields] of claimed.messages) {
+      const xpendingInfo = await this.getXPendingInfo(messageId);
+      const deliveryCount = xpendingInfo ? xpendingInfo.deliveryCount : 0;
+
+      if (deliveryCount >= MAX_RETRIES) {
+        const serializedEvent = this.getEventPayload(fields);
+        let failureReason = 'max retries exceeded';
+
+        if (!serializedEvent) {
+          failureReason = 'invalid event after max retries';
+          await this.quarantineMessage(messageId, fields || [], failureReason);
+          quarantined.push({ messageId, reason: failureReason });
+          continue;
+        }
+
+        const event = this.parseAuthEvent(serializedEvent);
+
+        if (!event) {
+          failureReason = 'invalid event after max retries';
+          await this.quarantineMessage(messageId, fields || [], failureReason);
+          quarantined.push({ messageId, reason: failureReason });
+          continue;
+        }
+
+        await this.quarantineMessage(messageId, fields || [], failureReason);
+        quarantined.push({ messageId, reason: failureReason });
+        continue;
+      }
+
       const serializedEvent = this.getEventPayload(fields);
 
       if (!serializedEvent) {
@@ -133,6 +163,7 @@ export class AuthEventConsumer implements OnModuleInit, OnModuleDestroy {
         );
         if (fields) {
           await this.quarantineMessage(messageId, fields, 'invalid event');
+          quarantined.push({ messageId, reason: 'invalid event' });
         }
         continue;
       }
@@ -145,6 +176,7 @@ export class AuthEventConsumer implements OnModuleInit, OnModuleDestroy {
         );
         if (fields) {
           await this.quarantineMessage(messageId, fields, 'invalid event');
+          quarantined.push({ messageId, reason: 'invalid event' });
         }
         continue;
       }
@@ -155,6 +187,7 @@ export class AuthEventConsumer implements OnModuleInit, OnModuleDestroy {
     return {
       events,
       nextCursor: claimed.nextCursor,
+      quarantined,
     };
   }
 
@@ -344,6 +377,51 @@ export class AuthEventConsumer implements OnModuleInit, OnModuleDestroy {
     }
 
     return null;
+  }
+
+  private async getXPendingInfo(
+    messageId: string,
+  ): Promise<{ idleTime: number; deliveryCount: number } | null> {
+    try {
+      const response = await this.client.call(
+        'XPENDING',
+        'INFO',
+        STREAM_NAME,
+        CONSUMER_GROUP,
+      );
+
+      if (!response || typeof response !== 'object') {
+        return null;
+      }
+
+      const pending = response as Array<{
+        messageId: string;
+        idleTime: number;
+        consumer: string;
+        lastDeliveryTime: number;
+        deliveryCount?: number;
+      }>;
+
+      const messageEntry = pending.find(
+        (entry) => entry.messageId === messageId,
+      );
+
+      if (!messageEntry) {
+        return null;
+      }
+
+      const deliveryCount =
+        messageEntry.deliveryCount !== undefined
+          ? messageEntry.deliveryCount
+          : 0;
+
+      return {
+        idleTime: messageEntry.idleTime,
+        deliveryCount,
+      };
+    } catch {
+      return null;
+    }
   }
 
   private parseAuthEvent(serializedEvent: string): AuthEvent | null {

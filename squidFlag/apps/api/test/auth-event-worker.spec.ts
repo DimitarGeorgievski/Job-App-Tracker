@@ -84,6 +84,7 @@ describe('AuthEventWorker', () => {
     consumer.reclaimAbandonedEvents.mockResolvedValue({
       events: [],
       nextCursor: '0-0',
+      quarantined: [],
     });
     consumer.acknowledgeMessage.mockResolvedValue(undefined);
 

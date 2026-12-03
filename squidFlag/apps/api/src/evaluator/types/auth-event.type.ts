@@ -17,4 +17,5 @@ export interface ConsumedAuthEvent {
 export interface ReclaimedAuthEvents {
   events: ConsumedAuthEvent[];
   nextCursor: string;
+  quarantined: Array<{ messageId: string; reason: string }>;
 }

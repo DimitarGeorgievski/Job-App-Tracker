@@ -331,6 +331,7 @@ describe('AuthEventConsumer', () => {
       expect(result).toEqual({
         events: [],
         nextCursor: '2000-0',
+        quarantined: [],
       });
     });
 
@@ -349,6 +350,7 @@ describe('AuthEventConsumer', () => {
           },
         ],
         nextCursor: '3000-0',
+        quarantined: [],
       });
     });
 
@@ -368,6 +370,7 @@ describe('AuthEventConsumer', () => {
           { messageId: '2001-0', event: failedEvent },
         ],
         nextCursor: '3000-0',
+        quarantined: [],
       });
     });
 
@@ -381,6 +384,12 @@ describe('AuthEventConsumer', () => {
       await expect(service.reclaimAbandonedEvents()).resolves.toEqual({
         events: [],
         nextCursor: '3000-0',
+        quarantined: [
+          {
+            messageId: '2000-0',
+            reason: 'invalid event',
+          },
+        ],
       });
     });
 
@@ -394,6 +403,7 @@ describe('AuthEventConsumer', () => {
       await expect(service.reclaimAbandonedEvents()).resolves.toEqual({
         events: [],
         nextCursor: '3000-0',
+        quarantined: [],
       });
     });
 
@@ -407,6 +417,12 @@ describe('AuthEventConsumer', () => {
       await expect(service.reclaimAbandonedEvents()).resolves.toEqual({
         events: [],
         nextCursor: '3000-0',
+        quarantined: [
+          {
+            messageId: '2000-0',
+            reason: 'invalid event',
+          },
+        ],
       });
     });
 
