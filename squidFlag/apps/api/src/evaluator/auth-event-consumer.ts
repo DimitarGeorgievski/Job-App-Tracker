@@ -28,30 +28,110 @@ const MIN_IDLE_TIME_MS = 10000;
 const MAX_RETRIES = 5;
 
 const QUARANTINE_LUA_SCRIPT = `
+
 local dlq_stream = KEYS[1]
 local source_stream = KEYS[2]
+local idempotency_hash = KEYS[3]
+
 local consumer_group = ARGV[1]
 local message_id = ARGV[2]
-local source = ARGV[3]
-local quarantined_at = ARGV[4]
-local reason = ARGV[5]
-local original_fields = ARGV[6]
+local event_id = ARGV[3]
+local source = ARGV[4]
+local quarantined_at = ARGV[5]
+local reason = ARGV[6]
+local original_fields = ARGV[7]
+local idempotency_key = ARGV[8]
 
--- Validate arguments
-if not original_fields or #original_fields == 0 then
-  error('original_fields must not be empty')
+if not consumer_group or consumer_group == '' then
+  return redis.error_reply('consumer_group must not be empty')
 end
 
--- Atomically XADD to DLQ with all metadata and original fields
-local dlq_id = redis.call('XADD', dlq_stream, '*',
+if not message_id or message_id == '' then
+  return redis.error_reply('message_id must not be empty')
+end
+
+if not source or source == '' then
+  return redis.error_reply('source must not be empty')
+end
+
+if not quarantined_at or quarantined_at == '' then
+  return redis.error_reply('quarantined_at must not be empty')
+end
+
+if not reason or reason == '' then
+  return redis.error_reply('reason must not be empty')
+end
+
+if not original_fields or original_fields == '' then
+  return redis.error_reply('original_fields must not be empty')
+end
+
+if not idempotency_key or idempotency_key == '' then
+  return redis.error_reply('idempotency_key must not be empty')
+end
+
+local function key_type(key)
+  return redis.call('TYPE', key).ok
+end
+
+local dlq_type = key_type(dlq_stream)
+local source_type = key_type(source_stream)
+local index_type = key_type(idempotency_hash)
+
+if dlq_type ~= 'none' and dlq_type ~= 'stream' then
+  return redis.error_reply('DLQ key must be a stream')
+end
+
+if source_type ~= 'stream' then
+  return redis.error_reply('Source key must be a stream')
+end
+
+if index_type ~= 'none' and index_type ~= 'hash' then
+  return redis.error_reply('Idempotency index must be a hash')
+end
+
+local existing_dlq_id = redis.call(
+  'HGET',
+  idempotency_hash,
+  idempotency_key
+)
+
+if existing_dlq_id then
+  local ack_result = redis.call(
+    'XACK',
+    source_stream,
+    consumer_group,
+    message_id
+  )
+
+  return { existing_dlq_id, ack_result }
+end
+
+local dlq_id = redis.call(
+  'XADD',
+  dlq_stream,
+  '*',
   'source', source,
   'messageId', message_id,
+  'eventId', event_id,
   'quarantinedAt', quarantined_at,
   'reason', reason,
-  'originalFields', original_fields)
+  'originalFields', original_fields
+)
 
--- Atomically XACK the original message
-local ack_result = redis.call('XACK', source_stream, consumer_group, message_id)
+redis.call(
+  'HSET',
+  idempotency_hash,
+  idempotency_key,
+  dlq_id
+)
+
+local ack_result = redis.call(
+  'XACK',
+  source_stream,
+  consumer_group,
+  message_id
+)
 
 return { dlq_id, ack_result }
 `;
@@ -198,20 +278,34 @@ export class AuthEventConsumer implements OnModuleInit, OnModuleDestroy {
   ): Promise<{ dlqId: string; ackResult: number }> {
     const quarantinedAt = new Date().toISOString();
     const source = STREAM_NAME;
+    let eventId = '';
+
+    for (let index = 0; index < fields.length - 1; index += 2) {
+      const value = fields[index + 1];
+      if (fields[index] === 'event' && typeof value === 'string') {
+        eventId = value;
+        break;
+      }
+    }
+
     const originalFields = JSON.stringify(fields);
+    const idempotencyKey = JSON.stringify([source, CONSUMER_GROUP, messageId]);
 
     try {
       const result = (await this.client.eval(
         QUARANTINE_LUA_SCRIPT,
-        2,
+        3,
         DLQ_STREAM_NAME,
         STREAM_NAME,
+        'sdk-key-auth-events-dlq-ids',
         CONSUMER_GROUP,
         messageId,
+        eventId,
         source,
         quarantinedAt,
         reason,
         originalFields,
+        idempotencyKey,
       )) as [string, number];
 
       return {

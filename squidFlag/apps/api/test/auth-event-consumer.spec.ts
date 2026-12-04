@@ -59,6 +59,11 @@ const mockRedisClient = {
   quit: jest.fn<() => Promise<'OK'>>(),
   disconnect: jest.fn<() => void>(),
   eval: jest.fn<(...args: unknown[]) => Promise<[string, number]>>(),
+  sismember: jest.fn<(...args: (string | Buffer)[]) => Promise<number>>(),
+  hset: jest.fn<(...args: (string | Buffer)[]) => Promise<number>>(),
+  hgetall:
+    jest.fn<(...args: (string | Buffer)[]) => Promise<[string, string]>>(),
+  xack: jest.fn<(...args: (string | number)[]) => Promise<number>>(),
 };
 
 function serializeEvent(
@@ -78,12 +83,26 @@ function streamResponse(
   return [[STREAM_NAME, messages]];
 }
 
+function getEvalArgs(): unknown[] {
+  const call = mockRedisClient.eval.mock.calls.at(-1);
+
+  if (!call) {
+    throw new Error('Expected Redis eval to be called');
+  }
+
+  return call;
+}
+
 describe('AuthEventConsumer', () => {
   let service: AuthEventConsumer;
 
   beforeEach(() => {
     jest.clearAllMocks();
     mockRedisClient.eval.mockResolvedValue(['dlq-1', 1]);
+    mockRedisClient.sismember.mockResolvedValue(0);
+    mockRedisClient.hset.mockResolvedValue(1);
+    mockRedisClient.hgetall.mockResolvedValue(['messageId', 'dlq-1']);
+    mockRedisClient.xack.mockResolvedValue(1);
     mockRedisClient.status = 'ready';
     mockRedisClient.connect.mockResolvedValue('OK');
     mockRedisClient.xgroup.mockResolvedValue('OK');
@@ -93,6 +112,88 @@ describe('AuthEventConsumer', () => {
 
     RedisMock.mockImplementation(() => mockRedisClient);
     service = new AuthEventConsumer(mockEnv);
+  });
+
+  describe('quarantineMessage', () => {
+    const messageId = '2000-0';
+    const fields = ['event', serializeEvent(successfulEvent)];
+    const reason = 'invalid event';
+
+    it('executes the quarantine script with the expected keys and arguments', async () => {
+      mockRedisClient.eval.mockResolvedValue(['1710000000000-0', 1]);
+
+      await expect(
+        service.quarantineMessage(messageId, fields, reason),
+      ).resolves.toEqual({
+        dlqId: '1710000000000-0',
+        ackResult: 1,
+      });
+
+      expect(mockRedisClient.eval).toHaveBeenCalledTimes(1);
+
+      const args = getEvalArgs();
+
+      expect(args[1]).toBe(3);
+      expect(args[2]).toBe('sdk-key-auth-events-dlq');
+      expect(args[3]).toBe(STREAM_NAME);
+      expect(args[4]).toBe('sdk-key-auth-events-dlq-ids');
+
+      expect(args[5]).toBe(CONSUMER_GROUP);
+      expect(args[6]).toBe(messageId);
+      expect(args[7]).toBe(serializeEvent(successfulEvent));
+      expect(args[8]).toBe(STREAM_NAME);
+      expect(args[10]).toBe(reason);
+      expect(args[11]).toBe(JSON.stringify(fields));
+      expect(args[12]).toBe(
+        JSON.stringify([STREAM_NAME, CONSUMER_GROUP, messageId]),
+      );
+    });
+
+    it('uses an empty event ID when the event field is missing', async () => {
+      await service.quarantineMessage(messageId, ['other', 'value'], reason);
+
+      expect(getEvalArgs()[7]).toBe('');
+    });
+
+    it('uses an empty event ID when the event value is missing', async () => {
+      await service.quarantineMessage(messageId, ['event'], reason);
+
+      expect(getEvalArgs()[7]).toBe('');
+    });
+
+    it('preserves the original fields in the serialized payload', async () => {
+      const originalFields = [
+        'event',
+        serializeEvent(successfulEvent),
+        'extra',
+        'original-value',
+      ];
+
+      await service.quarantineMessage(messageId, originalFields, reason);
+
+      expect(getEvalArgs()[11]).toBe(JSON.stringify(originalFields));
+    });
+
+    it('propagates Redis errors', async () => {
+      mockRedisClient.eval.mockRejectedValue(
+        new Error('Redis quarantine failed'),
+      );
+
+      await expect(
+        service.quarantineMessage(messageId, fields, reason),
+      ).rejects.toThrow('Redis quarantine failed');
+    });
+
+    it('returns the DLQ ID and ACK result from Redis', async () => {
+      mockRedisClient.eval.mockResolvedValue(['1710000000001-0', 0]);
+
+      await expect(
+        service.quarantineMessage(messageId, fields, reason),
+      ).resolves.toEqual({
+        dlqId: '1710000000001-0',
+        ackResult: 0,
+      });
+    });
   });
 
   afterEach(() => {
