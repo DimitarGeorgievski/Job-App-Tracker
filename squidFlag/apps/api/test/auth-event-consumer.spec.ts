@@ -64,6 +64,8 @@ const mockRedisClient = {
   hgetall:
     jest.fn<(...args: (string | Buffer)[]) => Promise<[string, string]>>(),
   xack: jest.fn<(...args: (string | number)[]) => Promise<number>>(),
+  xrange:
+    jest.fn<(...args: (string | number)[]) => Promise<[string, string[]][]>>(),
 };
 
 function serializeEvent(
@@ -104,6 +106,7 @@ describe('AuthEventConsumer', () => {
     mockRedisClient.hgetall.mockResolvedValue(['messageId', 'dlq-1']);
     mockRedisClient.xack.mockResolvedValue(1);
     mockRedisClient.status = 'ready';
+    mockRedisClient.xrange.mockResolvedValue([]);
     mockRedisClient.connect.mockResolvedValue('OK');
     mockRedisClient.xgroup.mockResolvedValue('OK');
     mockRedisClient.xreadgroup.mockResolvedValue(null);
@@ -113,7 +116,175 @@ describe('AuthEventConsumer', () => {
     RedisMock.mockImplementation(() => mockRedisClient);
     service = new AuthEventConsumer(mockEnv);
   });
+  describe('getDLQMessages', () => {
+    const firstMessage = [
+      '1710000000000-0',
+      [
+        'source',
+        STREAM_NAME,
+        'messageId',
+        '1000-0',
+        'eventId',
+        'event-123',
+        'quarantinedAt',
+        '2026-12-11T12:00:00.000Z',
+        'reason',
+        'invalid event',
+        'originalFields',
+        JSON.stringify(['event', 'payload']),
+      ],
+    ] as [string, string[]];
 
+    const secondMessage = [
+      '1710000000001-0',
+      [
+        'source',
+        STREAM_NAME,
+        'messageId',
+        '1001-0',
+        'eventId',
+        'event-456',
+        'quarantinedAt',
+        '2026-12-11T12:01:00.000Z',
+        'reason',
+        'invalid event',
+        'originalFields',
+        JSON.stringify(['event', 'payload-2']),
+      ],
+    ] as [string, string[]];
+
+    it('returns an empty result when the DLQ is empty', async () => {
+      mockRedisClient.xrange.mockResolvedValue([]);
+
+      await expect(service.getDLQMessages()).resolves.toEqual({
+        messages: [],
+      });
+
+      expect(mockRedisClient.xrange).toHaveBeenCalledWith(
+        'sdk-key-auth-events-dlq',
+        '-',
+        '+',
+        'COUNT',
+        21,
+      );
+    });
+
+    it('returns a page and an exclusive next cursor when more messages exist', async () => {
+      mockRedisClient.xrange.mockResolvedValue([
+        firstMessage,
+        secondMessage,
+        ['1710000000002-0', ['reason', 'invalid event']],
+      ]);
+
+      const result = await service.getDLQMessages('-', 2);
+
+      expect(result.messages).toHaveLength(2);
+      expect(result.nextCursor).toBe('(1710000000001-0');
+      expect(mockRedisClient.xrange).toHaveBeenCalledWith(
+        'sdk-key-auth-events-dlq',
+        '-',
+        '+',
+        'COUNT',
+        3,
+      );
+    });
+
+    it('uses the exclusive cursor for the next page', async () => {
+      mockRedisClient.xrange.mockResolvedValue([secondMessage]);
+
+      const result = await service.getDLQMessages('(1710000000000-0', 2);
+
+      expect(mockRedisClient.xrange).toHaveBeenCalledWith(
+        'sdk-key-auth-events-dlq',
+        '(1710000000000-0',
+        '+',
+        'COUNT',
+        3,
+      );
+
+      expect(result.messages).toHaveLength(1);
+      expect(result.nextCursor).toBeUndefined();
+    });
+
+    it('does not return a cursor when the page has no additional messages', async () => {
+      mockRedisClient.xrange.mockResolvedValue([firstMessage]);
+
+      const result = await service.getDLQMessages('-', 2);
+
+      expect(result.nextCursor).toBeUndefined();
+    });
+
+    it('preserves malformed original fields', async () => {
+      mockRedisClient.xrange.mockResolvedValue([
+        [
+          '1710000000000-0',
+          ['originalFields', '{invalid-json', 'reason', 'invalid event'],
+        ],
+      ]);
+
+      const result = await service.getDLQMessages();
+
+      expect(result.messages[0]).toMatchObject({
+        originalFields: [],
+        originalFieldsRaw: '{invalid-json',
+        reason: 'invalid event',
+      });
+    });
+
+    it('preserves unknown DLQ fields', async () => {
+      mockRedisClient.xrange.mockResolvedValue([
+        ['1710000000000-0', ['customMetadata', 'custom-value']],
+      ]);
+
+      const result = await service.getDLQMessages();
+
+      expect(result.messages[0]?.additionalFields).toEqual({
+        customMetadata: 'custom-value',
+      });
+    });
+
+    it('does not invent a quarantine timestamp when it is missing', async () => {
+      mockRedisClient.xrange.mockResolvedValue([
+        ['1710000000000-0', ['reason', 'invalid event']],
+      ]);
+
+      const result = await service.getDLQMessages();
+
+      expect(result.messages[0]?.quarantinedAt).toBeUndefined();
+    });
+
+    it.each([0, -1, 101, 1.5, NaN, Infinity])(
+      'rejects invalid page size %s',
+      async (limit) => {
+        await expect(service.getDLQMessages('-', limit)).rejects.toThrow(
+          'Limit must be an integer',
+        );
+
+        expect(mockRedisClient.xrange).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['invalid', '1710000000000-0', '(invalid', '(1-2-3'])(
+      'rejects invalid cursor %s',
+      async (cursor) => {
+        await expect(service.getDLQMessages(cursor)).rejects.toThrow(
+          'Invalid DLQ pagination cursor',
+        );
+
+        expect(mockRedisClient.xrange).not.toHaveBeenCalled();
+      },
+    );
+
+    it('propagates Redis errors', async () => {
+      mockRedisClient.xrange.mockRejectedValue(
+        new Error('Redis XRANGE failed'),
+      );
+
+      await expect(service.getDLQMessages()).rejects.toThrow(
+        'Redis XRANGE failed',
+      );
+    });
+  });
   describe('quarantineMessage', () => {
     const messageId = '2000-0';
     const fields = ['event', serializeEvent(successfulEvent)];

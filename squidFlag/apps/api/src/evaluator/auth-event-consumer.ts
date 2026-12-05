@@ -15,6 +15,7 @@ import {
 } from './evaluator-auth-event';
 import type {
   ConsumedAuthEvent,
+  DLQMessage,
   ReclaimedAuthEvents,
   RedisStreamResponse,
 } from './types/auth-event.type';
@@ -26,6 +27,8 @@ const CONSUMER_BATCH_SIZE = 10;
 const CONSUMER_BLOCK_MS = 5000;
 const MIN_IDLE_TIME_MS = 10000;
 const MAX_RETRIES = 5;
+const MAX_DLQ_PAGE_SIZE = 100;
+const DEFAULT_DLQ_PAGE_SIZE = 20;
 
 const QUARANTINE_LUA_SCRIPT = `
 
@@ -591,5 +594,114 @@ export class AuthEventConsumer implements OnModuleInit, OnModuleDestroy {
     }
 
     this.client.disconnect();
+  }
+
+  async getDLQMessages(
+    cursor = '-',
+    limit = DEFAULT_DLQ_PAGE_SIZE,
+  ): Promise<{
+    messages: DLQMessage[];
+    nextCursor?: string;
+  }> {
+    if (
+      !Number.isSafeInteger(limit) ||
+      limit < 1 ||
+      limit > MAX_DLQ_PAGE_SIZE
+    ) {
+      throw new Error(
+        `Limit must be an integer between 1 and ${MAX_DLQ_PAGE_SIZE}`,
+      );
+    }
+
+    if (cursor !== '-' && !/^\(\d+-\d+$/.test(cursor)) {
+      throw new Error('Invalid DLQ pagination cursor');
+    }
+
+    const response = await this.client.xrange(
+      DLQ_STREAM_NAME,
+      cursor,
+      '+',
+      'COUNT',
+      limit + 1,
+    );
+
+    if (!response || response.length === 0) {
+      return { messages: [] };
+    }
+
+    const hasMore = response.length > limit;
+    const page = response.slice(0, limit);
+
+    const messages: DLQMessage[] = page.map(([messageId, fields]) => {
+      const fieldMap: Record<string, string> = {};
+
+      for (let index = 0; index < fields.length - 1; index += 2) {
+        const key = fields[index];
+        const value = fields[index + 1];
+
+        if (key !== undefined && value !== undefined) {
+          fieldMap[key] = value;
+        }
+      }
+
+      const knownFields = new Set([
+        'source',
+        'messageId',
+        'eventId',
+        'quarantinedAt',
+        'reason',
+        'originalFields',
+      ]);
+
+      const additionalFields: Record<string, string> = {};
+
+      for (const [key, value] of Object.entries(fieldMap)) {
+        if (!knownFields.has(key)) {
+          additionalFields[key] = value;
+        }
+      }
+
+      const originalFieldsRaw = fieldMap.originalFields;
+      let originalFields: string[] = [];
+
+      if (originalFieldsRaw !== undefined) {
+        try {
+          const parsed: unknown = JSON.parse(originalFieldsRaw);
+
+          if (
+            Array.isArray(parsed) &&
+            parsed.every((field): field is string => typeof field === 'string')
+          ) {
+            originalFields = parsed;
+          }
+        } catch {
+          originalFields = [];
+        }
+      }
+
+      return {
+        messageId,
+        source: fieldMap.source ?? STREAM_NAME,
+        consumerGroup: CONSUMER_GROUP,
+        originalMessageId: fieldMap.messageId || undefined,
+        eventId: fieldMap.eventId || undefined,
+        quarantinedAt: fieldMap.quarantinedAt || undefined,
+        reason: fieldMap.reason || undefined,
+        originalFields,
+        originalFieldsRaw:
+          originalFieldsRaw !== undefined && originalFields.length === 0
+            ? originalFieldsRaw
+            : undefined,
+        additionalFields:
+          Object.keys(additionalFields).length > 0
+            ? additionalFields
+            : undefined,
+      };
+    });
+
+    return {
+      messages,
+      nextCursor: hasMore ? `(${page[page.length - 1]![0]}` : undefined,
+    };
   }
 }

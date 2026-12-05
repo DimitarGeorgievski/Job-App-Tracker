@@ -19,3 +19,16 @@ export interface ReclaimedAuthEvents {
   nextCursor: string;
   quarantined: Array<{ messageId: string; reason: string }>;
 }
+
+export interface DLQMessage {
+  messageId: string;
+  source: string;
+  consumerGroup: string;
+  originalMessageId?: string;
+  eventId?: string;
+  quarantinedAt?: string;
+  reason?: string;
+  originalFields: string[];
+  originalFieldsRaw?: string;
+  additionalFields?: Record<string, string>;
+}
