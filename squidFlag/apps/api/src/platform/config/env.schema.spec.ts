@@ -7,10 +7,46 @@ const testEnv = {
   REDIS_URL: 'redis://localhost:6380',
   DATABASE_URL: 'postgresql://user:password@localhost:5432/squidflag',
   CORS_ORIGINS: 'http://localhost:3000',
+  PLATFORM_OPERATOR_TOKEN: 'test-platform-operator-token-123456789',
   JWT_SECRET: 'test-jwt-secret-that-is-at-least-32-characters',
   SDK_KEY_PEPPER: 'test-sdk-key-pepper-that-is-at-least-32-chars',
 };
 describe('parseEnv', () => {
+  it('requires PLATFORM_OPERATOR_TOKEN for all role', () => {
+    expect(() =>
+      parseEnv({
+        ...testEnv,
+        PLATFORM_OPERATOR_TOKEN: undefined,
+      }),
+    ).toThrow('PLATFORM_OPERATOR_TOKEN');
+  });
+
+  it('requires PLATFORM_OPERATOR_TOKEN for control role', () => {
+    expect(() =>
+      parseEnv({
+        ...testEnv,
+        APP_ROLE: 'control',
+        PLATFORM_OPERATOR_TOKEN: undefined,
+      }),
+    ).toThrow('PLATFORM_OPERATOR_TOKEN');
+  });
+
+  it('rejects PLATFORM_OPERATOR_TOKEN shorter than 32 characters', () => {
+    expect(() =>
+      parseEnv({
+        ...testEnv,
+        PLATFORM_OPERATOR_TOKEN: 'short',
+      }),
+    ).toThrow('PLATFORM_OPERATOR_TOKEN');
+  });
+  it('rejects evaluator with PLATFORM_OPERATOR_TOKEN set', () => {
+    expect(() =>
+      parseEnv({
+        ...testEnv,
+        APP_ROLE: 'evaluator',
+      }),
+    ).toThrow('Evaluator must not have PLATFORM_OPERATOR_TOKEN set');
+  });
   it('defaults APP_ROLE to all', () => {
     expect(parseEnv(testEnv).APP_ROLE).toBe('all');
   });
@@ -42,7 +78,11 @@ describe('parseEnv', () => {
     expect(env.PORT).toBe(3000);
   });
   it('allows evaluator without DATABASE_URL', () => {
-    const { DATABASE_URL: _, ...envWithoutDatabase } = testEnv;
+    const {
+      DATABASE_URL: _,
+      PLATFORM_OPERATOR_TOKEN: __,
+      ...envWithoutDatabase
+    } = testEnv;
     expect(
       parseEnv({
         ...envWithoutDatabase,
@@ -79,6 +119,7 @@ describe('parseEnv', () => {
     const {
       CORS_ORIGINS: _,
       DATABASE_URL: __,
+      PLATFORM_OPERATOR_TOKEN: ___,
       ...envWithoutOptionalValues
     } = testEnv;
     expect(

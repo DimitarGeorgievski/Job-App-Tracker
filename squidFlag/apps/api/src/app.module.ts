@@ -17,6 +17,8 @@ import { FlagModule } from './flag/flag.module';
 import { AuthEventConsumer } from './evaluator/auth-event-consumer';
 import { AuthEventPersistenceService } from './evaluator/auth-event-persistence.service';
 import { AuthEventWorker } from './evaluator/auth-event-worker.service';
+import { AuthEventDlqController } from './auth/auth-event-dlq.controller';
+import { PlatformOperatorGuard } from './auth/guards/platform-operator.guard';
 
 @Module({})
 export class AppModule {
@@ -38,14 +40,23 @@ export class AppModule {
             ]),
         R2Module.register(config),
       ],
-      controllers: [AppController, HealthController],
+      controllers: [
+        AppController,
+        HealthController,
+        ...(isEvaluator ? [] : [AuthEventDlqController]),
+      ],
       providers: [
         { provide: APP_ENV, useValue: config },
         AppService,
         HealthService,
         ...(isEvaluator
           ? []
-          : [AuthEventConsumer, AuthEventPersistenceService, AuthEventWorker]),
+          : [
+              AuthEventConsumer,
+              AuthEventPersistenceService,
+              AuthEventWorker,
+              PlatformOperatorGuard,
+            ]),
       ],
     };
   }

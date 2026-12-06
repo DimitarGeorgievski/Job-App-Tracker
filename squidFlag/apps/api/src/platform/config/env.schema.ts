@@ -5,6 +5,7 @@ const appRoleSchema = z.enum(['all', 'control', 'evaluator']);
 const baseEnvSchema = z.object({
   NODE_ENV: nodeEnvSchema.default('development'),
   APP_ROLE: appRoleSchema,
+  PLATFORM_OPERATOR_TOKEN: z.string().min(32).optional(),
   HOST: z.string().trim().min(1).default('localhost'),
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   LOG_LEVEL: z
@@ -41,12 +42,14 @@ const roleEnvSchema = z.discriminatedUnion('APP_ROLE', [
   baseEnvSchema.extend({
     APP_ROLE: z.literal('all'),
     DATABASE_URL: databaseUrlSchema,
+    PLATFORM_OPERATOR_TOKEN: z.string().min(32),
     CORS_ORIGINS: z.string().trim().min(1),
     JWT_SECRET: z.string().min(32),
   }),
   baseEnvSchema.extend({
     APP_ROLE: z.literal('control'),
     DATABASE_URL: databaseUrlSchema,
+    PLATFORM_OPERATOR_TOKEN: z.string().min(32),
     CORS_ORIGINS: z.string().trim().min(1),
     JWT_SECRET: z.string().min(32),
   }),
@@ -58,6 +61,10 @@ const roleEnvSchema = z.discriminatedUnion('APP_ROLE', [
       message:
         'Evaluator must not have DATABASE_URL set; it reads only from Redis and R2',
       path: ['DATABASE_URL'],
+    })
+    .refine((env) => env.PLATFORM_OPERATOR_TOKEN === undefined, {
+      message: 'Evaluator must not have PLATFORM_OPERATOR_TOKEN set',
+      path: ['PLATFORM_OPERATOR_TOKEN'],
     })
     .refine(
       (env) =>

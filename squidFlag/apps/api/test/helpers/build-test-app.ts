@@ -17,16 +17,25 @@ interface BuildTestAppOptions {
   role: AppRole;
   overrides?: Record<string, string | undefined>;
 }
+
 export async function buildTestApp({
   role,
   overrides = {},
 }: BuildTestAppOptions): Promise<NestFastifyApplication> {
-  const config = parseEnv({
+  const baseConfig = {
     ...e2eConfig,
     ...overrides,
     NODE_ENV: 'test',
     APP_ROLE: role,
-  });
+  };
+
+  const config = parseEnv(
+    role === 'evaluator'
+      ? (({ PLATFORM_OPERATOR_TOKEN: _, ...evaluatorConfig }) =>
+          evaluatorConfig)(baseConfig)
+      : baseConfig,
+  );
+
   assertTestDatabase(config);
   const mockR2Service = new MockR2Service();
   const moduleBuilder = Test.createTestingModule({
