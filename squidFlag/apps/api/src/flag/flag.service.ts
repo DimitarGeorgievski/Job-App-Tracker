@@ -200,6 +200,7 @@ export class FlagService {
             projectId: projId,
             key: validatedDto.key,
             name: validatedDto.name,
+            description: validatedDto.description,
             flagType: 'BOOLEAN',
           },
         });
@@ -402,7 +403,12 @@ export class FlagService {
     orgId: string,
     projId: string,
     envId: string,
-    dto: { name?: string; enabled?: boolean; defaultValue?: boolean },
+    dto: {
+      name?: string;
+      enabled?: boolean;
+      defaultValue?: boolean;
+      description?: string | null;
+    },
     userId: string,
   ): Promise<{ flag: unknown; config: unknown; envRevision: number }> {
     const validation = UpdateFlagSchema.safeParse(dto);
@@ -466,6 +472,11 @@ export class FlagService {
           ? { name: validatedDto.name }
           : undefined;
 
+      const descriptionData =
+        validatedDto.description !== undefined
+          ? { description: validatedDto.description }
+          : undefined;
+
       const configData = {
         ...(validatedDto.enabled !== undefined
           ? { enabled: validatedDto.enabled }
@@ -475,18 +486,28 @@ export class FlagService {
           : {}),
       };
 
-      if (!flagData && Object.keys(configData).length === 0) {
+      if (
+        !flagData &&
+        Object.keys(configData).length === 0 &&
+        descriptionData?.description === undefined
+      ) {
         throw new BadRequestException('At least one field must be provided');
       }
 
-      const updatedFlag = flagData
-        ? await tx.featureFlag.update({
-            where: { id: flag.id },
-            data: flagData,
-          })
-        : await tx.featureFlag.findUniqueOrThrow({
-            where: { id: flag.id },
-          });
+      const updateFlagData: Prisma.FeatureFlagUpdateInput = {
+        ...flagData,
+        ...descriptionData,
+      };
+
+      const updatedFlag =
+        flagData || descriptionData
+          ? await tx.featureFlag.update({
+              where: { id: flag.id },
+              data: updateFlagData,
+            })
+          : await tx.featureFlag.findUniqueOrThrow({
+              where: { id: flag.id },
+            });
 
       const updatedConfig =
         Object.keys(configData).length > 0
@@ -528,6 +549,7 @@ export class FlagService {
             name: validatedDto.name ?? null,
             enabled: validatedDto.enabled ?? null,
             defaultValue: validatedDto.defaultValue ?? null,
+            description: validatedDto.description ?? null,
           },
         },
       });

@@ -14,10 +14,28 @@ export const E2E_FIXTURES = {
     email: 'e2e-viewer@squidflag.test',
     password: 'SquidFlag-E2E-Viewer-2026!',
   },
+  orgBUser: {
+    id: '0197f8c0-1234-7abc-8def-0123456789ba',
+    email: 'e2e-orgb@squidflag.test',
+    password: 'SquidFlag-E2E-OrgB-2026!',
+  },
   organization: {
     id: '0197f8c0-1234-7abc-8def-0123456789ab',
     name: 'E2E Test Organization',
     slug: 'e2e-test-organization',
+  },
+  orgB: {
+    id: '0197f8c0-1234-7abc-8def-0123456789bb',
+    name: 'E2E Org B',
+    slug: 'e2e-org-b',
+    projectId: '0197f8c0-1234-7abc-8def-0123456789bc',
+    environment: {
+      id: '0197f8c0-1234-7abc-8def-0123456789bd',
+      key: 'org-b-env',
+      name: 'Org B Environment',
+      organizationId: '0197f8c0-1234-7abc-8def-0123456789bb',
+      projectId: '0197f8c0-1234-7abc-8def-0123456789bc',
+    } as const,
   },
   archivedOrganization: {
     id: '0197f8c0-1234-7abc-8def-0123456789ac',

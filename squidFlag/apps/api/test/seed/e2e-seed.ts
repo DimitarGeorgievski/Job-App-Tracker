@@ -187,6 +187,91 @@ export async function seedE2eDatabase(config: AppEnv): Promise<void> {
         role: MembershipRole.VIEWER,
       },
     });
+    await prisma.organization.upsert({
+      where: {
+        id: E2E_FIXTURES.orgB.id,
+      },
+      create: {
+        id: E2E_FIXTURES.orgB.id,
+        name: E2E_FIXTURES.orgB.name,
+        slug: E2E_FIXTURES.orgB.slug,
+      },
+      update: {
+        name: E2E_FIXTURES.orgB.name,
+        slug: E2E_FIXTURES.orgB.slug,
+      },
+    });
+    await prisma.project.upsert({
+      where: {
+        id: E2E_FIXTURES.orgB.projectId,
+      },
+      create: {
+        id: E2E_FIXTURES.orgB.projectId,
+        organizationId: E2E_FIXTURES.orgB.id,
+        name: 'E2E Org B Project',
+        slug: 'e2e-org-b-project',
+      },
+      update: {
+        organizationId: E2E_FIXTURES.orgB.id,
+        name: 'E2E Org B Project',
+        slug: 'e2e-org-b-project',
+      },
+    });
+    await prisma.environment.upsert({
+      where: {
+        id: E2E_FIXTURES.orgB.environment.id,
+      },
+      create: {
+        id: E2E_FIXTURES.orgB.environment.id,
+        key: 'org-b-env',
+        name: 'Org B Environment',
+        organizationId: E2E_FIXTURES.orgB.id,
+        projectId: E2E_FIXTURES.orgB.projectId,
+        draftRevision: 0,
+      },
+      update: {
+        key: 'org-b-env',
+        name: 'Org B Environment',
+        organizationId: E2E_FIXTURES.orgB.id,
+        projectId: E2E_FIXTURES.orgB.projectId,
+        draftRevision: 0,
+      },
+    });
+    const orgBPasswordHash = await hash(
+      E2E_FIXTURES.orgBUser.password,
+      BCRYPT_COST,
+    );
+    await prisma.user.upsert({
+      where: {
+        id: E2E_FIXTURES.orgBUser.id,
+      },
+      create: {
+        id: E2E_FIXTURES.orgBUser.id,
+        email: E2E_FIXTURES.orgBUser.email,
+        passwordHash: orgBPasswordHash,
+      },
+      update: {
+        email: E2E_FIXTURES.orgBUser.email,
+        passwordHash: orgBPasswordHash,
+        disabledAt: null,
+      },
+    });
+    await prisma.membership.upsert({
+      where: {
+        organizationId_userId: {
+          organizationId: E2E_FIXTURES.orgB.id,
+          userId: E2E_FIXTURES.orgBUser.id,
+        },
+      },
+      create: {
+        organizationId: E2E_FIXTURES.orgB.id,
+        userId: E2E_FIXTURES.orgBUser.id,
+        role: MembershipRole.OWNER,
+      },
+      update: {
+        role: MembershipRole.OWNER,
+      },
+    });
     await prisma.project.upsert({
       where: {
         id: E2E_FIXTURES.project.id,

@@ -8,6 +8,7 @@ export const _CreateFlagDto = z.object({
     .max(63),
   defaultValue: z.boolean(),
   enabled: z.boolean(),
+  description: z.string().optional(),
   rules: z
     .array(
       z.object({

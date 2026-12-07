@@ -127,6 +127,7 @@ describe('FlagController (e2e)', () => {
   let authCookie: string = '';
   let editorCookie: string = '';
   let viewerCookie: string = '';
+  let orgBCookie: string = '';
   function ruleDto(
     overrides: Partial<{
       priority: number;
@@ -200,6 +201,7 @@ describe('FlagController (e2e)', () => {
     authCookie = await loginAs(E2E_FIXTURES.user);
     editorCookie = await loginAs(E2E_FIXTURES.editorUser);
     viewerCookie = await loginAs(E2E_FIXTURES.viewerUser);
+    orgBCookie = await loginAs(E2E_FIXTURES.orgBUser);
   });
 
   afterAll(async () => {
@@ -2194,6 +2196,105 @@ describe('FlagController (e2e)', () => {
           environmentId: E2E_FIXTURES.environment.id,
         },
       });
+    });
+  });
+  describe('Cross-organization isolation', () => {
+    it("Org B cannot create a flag in Org A's project/environment", async () => {
+      const result = await app.inject({
+        method: 'POST',
+        url:
+          '/flags?orgId=' +
+          E2E_FIXTURES.orgB.id +
+          '&projId=' +
+          E2E_FIXTURES.project.id +
+          '&envId=' +
+          E2E_FIXTURES.environment.id,
+        body: createFlagDto(),
+        headers: {
+          cookie: orgBCookie,
+          origin: E2E_ORIGIN,
+        },
+      });
+      expect(result.statusCode).toBe(HttpStatus.NOT_FOUND);
+    });
+
+    it("Org B cannot list Org A's flags", async () => {
+      const result = await app.inject({
+        method: 'GET',
+        url: `/flags?orgId=${E2E_FIXTURES.orgB.id}&projId=${E2E_FIXTURES.project.id}&envId=${E2E_FIXTURES.environment.id}`,
+        headers: {
+          cookie: orgBCookie,
+          origin: E2E_ORIGIN,
+        },
+      });
+      expect(result.statusCode).toBe(HttpStatus.NOT_FOUND);
+    });
+
+    it("Org B cannot retrieve Org A's flag by key", async () => {
+      // First create a flag as Org A, then try to retrieve it as Org B
+      await app.inject({
+        method: 'POST',
+        url:
+          '/flags?orgId=' +
+          E2E_FIXTURES.organization.id +
+          '&projId=' +
+          E2E_FIXTURES.project.id +
+          '&envId=' +
+          E2E_FIXTURES.environment.id,
+        body: createFlagDto({
+          name: 'Key Test Flag',
+          key: 'key-test-flag',
+          defaultValue: true,
+          enabled: true,
+        }),
+        headers: headers(),
+      });
+      const result = await app.inject({
+        method: 'GET',
+        url: `/flags/key-test-flag?orgId=${E2E_FIXTURES.orgB.id}&projId=${E2E_FIXTURES.project.id}&envId=${E2E_FIXTURES.environment.id}`,
+        headers: {
+          cookie: orgBCookie,
+          origin: E2E_ORIGIN,
+        },
+      });
+      expect(result.statusCode).toBe(HttpStatus.NOT_FOUND);
+    });
+
+    it("Org B cannot update Org A's flag", async () => {
+      // First create a flag as Org A, then try to update it as Org B
+      await app.inject({
+        method: 'POST',
+        url:
+          '/flags?orgId=' +
+          E2E_FIXTURES.organization.id +
+          '&projId=' +
+          E2E_FIXTURES.project.id +
+          '&envId=' +
+          E2E_FIXTURES.environment.id,
+        body: createFlagDto({
+          name: 'Update Test Flag',
+          key: 'update-test-flag-orgb',
+          defaultValue: true,
+          enabled: true,
+        }),
+        headers: headers(),
+      });
+      const result = await app.inject({
+        method: 'PATCH',
+        url:
+          '/flags/update-test-flag-orgb?orgId=' +
+          E2E_FIXTURES.orgB.id +
+          '&projId=' +
+          E2E_FIXTURES.project.id +
+          '&envId=' +
+          E2E_FIXTURES.environment.id,
+        body: { name: 'Hacked' },
+        headers: {
+          cookie: orgBCookie,
+          origin: E2E_ORIGIN,
+        },
+      });
+      expect(result.statusCode).toBe(HttpStatus.NOT_FOUND);
     });
   });
 });

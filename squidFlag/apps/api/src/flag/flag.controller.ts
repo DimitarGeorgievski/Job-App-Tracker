@@ -81,6 +81,7 @@ export class FlagController {
         name: body.name,
         enabled: body.enabled,
         defaultValue: body.defaultValue,
+        description: body.description,
       },
       user.sub,
     );
