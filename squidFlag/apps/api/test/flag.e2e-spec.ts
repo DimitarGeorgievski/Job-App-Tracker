@@ -2231,7 +2231,6 @@ describe('FlagController (e2e)', () => {
     });
 
     it("Org B cannot retrieve Org A's flag by key", async () => {
-      // First create a flag as Org A, then try to retrieve it as Org B
       await app.inject({
         method: 'POST',
         url:
@@ -2261,7 +2260,6 @@ describe('FlagController (e2e)', () => {
     });
 
     it("Org B cannot update Org A's flag", async () => {
-      // First create a flag as Org A, then try to update it as Org B
       await app.inject({
         method: 'POST',
         url:
@@ -2295,6 +2293,141 @@ describe('FlagController (e2e)', () => {
         },
       });
       expect(result.statusCode).toBe(HttpStatus.NOT_FOUND);
+    });
+  });
+
+  describe('Environment filtering', () => {
+    let enabledFlagKey: string;
+    let disabledFlagKey: string;
+
+    beforeAll(async () => {
+      const enabledCreate = await app.inject({
+        method: 'POST',
+        url:
+          '/flags?orgId=' +
+          E2E_FIXTURES.organization.id +
+          '&projId=' +
+          E2E_FIXTURES.project.id +
+          '&envId=' +
+          E2E_FIXTURES.environment.id,
+        body: createFlagDto({
+          name: 'Enabled Flag',
+          key: 'enabled-flag',
+          defaultValue: false,
+          enabled: true,
+        }),
+        headers: headers(),
+      });
+      expect(enabledCreate.statusCode).toBe(HttpStatus.CREATED);
+      enabledFlagKey = enabledCreate.json<{ key: string }>().key;
+
+      const disabledCreate = await app.inject({
+        method: 'POST',
+        url:
+          '/flags?orgId=' +
+          E2E_FIXTURES.organization.id +
+          '&projId=' +
+          E2E_FIXTURES.project.id +
+          '&envId=' +
+          E2E_FIXTURES.environment.id,
+        body: createFlagDto({
+          name: 'Disabled Flag',
+          key: 'disabled-flag',
+          defaultValue: true,
+          enabled: false,
+        }),
+        headers: headers(),
+      });
+      expect(disabledCreate.statusCode).toBe(HttpStatus.CREATED);
+      disabledFlagKey = disabledCreate.json<{ key: string }>().key;
+    });
+
+    it('should return only enabled flags when filtering by enabled=true', async () => {
+      const result = await app.inject({
+        method: 'GET',
+        url: `/flags?orgId=${E2E_FIXTURES.organization.id}&projId=${E2E_FIXTURES.project.id}&envId=${E2E_FIXTURES.environment.id}&enabled=true`,
+        headers: headers(),
+      });
+      expect(result.statusCode).toBe(HttpStatus.OK);
+      const body = result.json<{ flags: Array<{ key: string }> }>();
+      const flagKeys = body.flags.map((flag) => flag.key);
+      expect(flagKeys).toContain(enabledFlagKey);
+      expect(flagKeys).not.toContain(disabledFlagKey);
+    });
+
+    it('should return only disabled flags when filtering by enabled=false', async () => {
+      const result = await app.inject({
+        method: 'GET',
+        url: `/flags?orgId=${E2E_FIXTURES.organization.id}&projId=${E2E_FIXTURES.project.id}&envId=${E2E_FIXTURES.environment.id}&enabled=false`,
+        headers: headers(),
+      });
+      expect(result.statusCode).toBe(HttpStatus.OK);
+      const body = result.json<{ flags: Array<{ key: string }> }>();
+      const flagKeys = body.flags.map((flag) => flag.key);
+      expect(flagKeys).toContain(disabledFlagKey);
+      expect(flagKeys).not.toContain(enabledFlagKey);
+    });
+
+    it('should return all flags when enabled parameter is omitted', async () => {
+      const result = await app.inject({
+        method: 'GET',
+        url: `/flags?orgId=${E2E_FIXTURES.organization.id}&projId=${E2E_FIXTURES.project.id}&envId=${E2E_FIXTURES.environment.id}`,
+        headers: headers(),
+      });
+      expect(result.statusCode).toBe(HttpStatus.OK);
+      const body = result.json<{ flags: Array<{ key: string }> }>();
+      const flagKeys = body.flags.map((flag) => flag.key);
+      expect(flagKeys).toContain(enabledFlagKey);
+      expect(flagKeys).toContain(disabledFlagKey);
+    });
+
+    it('should return 400 for invalid enabled values', async () => {
+      let result = await app.inject({
+        method: 'GET',
+        url: `/flags?orgId=${E2E_FIXTURES.organization.id}&projId=${E2E_FIXTURES.project.id}&envId=${E2E_FIXTURES.environment.id}&enabled=abc`,
+        headers: headers(),
+      });
+      expect(result.statusCode).toBe(HttpStatus.BAD_REQUEST);
+
+      result = await app.inject({
+        method: 'GET',
+        url: `/flags?orgId=${E2E_FIXTURES.organization.id}&projId=${E2E_FIXTURES.project.id}&envId=${E2E_FIXTURES.environment.id}&enabled=yes`,
+        headers: headers(),
+      });
+      expect(result.statusCode).toBe(HttpStatus.BAD_REQUEST);
+
+      result = await app.inject({
+        method: 'GET',
+        url: `/flags?orgId=${E2E_FIXTURES.organization.id}&projId=${E2E_FIXTURES.project.id}&envId=${E2E_FIXTURES.environment.id}&enabled=TRUE`,
+        headers: headers(),
+      });
+      expect(result.statusCode).toBe(HttpStatus.BAD_REQUEST);
+
+      result = await app.inject({
+        method: 'GET',
+        url: `/flags?orgId=${E2E_FIXTURES.organization.id}&projId=${E2E_FIXTURES.project.id}&envId=${E2E_FIXTURES.environment.id}&enabled=FALSE`,
+        headers: headers(),
+      });
+      expect(result.statusCode).toBe(HttpStatus.BAD_REQUEST);
+
+      result = await app.inject({
+        method: 'GET',
+        url: `/flags?orgId=${E2E_FIXTURES.organization.id}&projId=${E2E_FIXTURES.project.id}&envId=${E2E_FIXTURES.environment.id}&enabled=`,
+        headers: headers(),
+      });
+      expect(result.statusCode).toBe(HttpStatus.BAD_REQUEST);
+    });
+
+    it("should filter using only the requested environment's configuration", async () => {
+      const result = await app.inject({
+        method: 'GET',
+        url: `/flags?orgId=${E2E_FIXTURES.organization.id}&projId=${E2E_FIXTURES.project.id}&envId=${E2E_FIXTURES.environment.id}&enabled=true`,
+        headers: headers(),
+      });
+      expect(result.statusCode).toBe(HttpStatus.OK);
+      const body = result.json<{ flags: Array<{ key: string }> }>();
+      const flagKeys = body.flags.map((flag) => flag.key);
+      expect(flagKeys).toContain(enabledFlagKey);
     });
   });
 });

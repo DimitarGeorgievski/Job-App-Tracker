@@ -10,6 +10,7 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
+  BadRequestException,
 } from '@nestjs/common';
 import { FlagService } from './flag.service';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
@@ -34,6 +35,7 @@ export class FlagController {
     @Query('orgId') orgId: string,
     @Query('projId') projId: string,
     @Query('envId') envId: string,
+    @Query('enabled') enabled: boolean,
     @CurrentUser() user: { sub: string },
   ) {
     return this.service.createFlag(user.sub, orgId, projId, envId, body);
@@ -46,8 +48,21 @@ export class FlagController {
     @Query('projId') projId: string,
     @Query('envId') envId: string,
     @CurrentUser() _user: { sub: string },
+    @Query('enabled') enabled?: string,
   ) {
-    return this.service.listFlags(orgId, projId, envId);
+    let enabledFilter: boolean | undefined;
+    if (enabled !== undefined) {
+      if (enabled === 'true') {
+        enabledFilter = true;
+      } else if (enabled === 'false') {
+        enabledFilter = false;
+      } else {
+        throw new BadRequestException(
+          'Invalid value for enabled query parameter; expected "true" or "false"',
+        );
+      }
+    }
+    return this.service.listFlags(orgId, projId, envId, enabledFilter);
   }
 
   @Get(':flagKey')
@@ -199,10 +214,10 @@ export class FlagController {
   @RequireOrgPermission('flag:edit')
   async revertDraft(
     @Param('flagKey') flagKey: string,
+    @Body() body: RevertDraftDto,
     @Query('orgId') orgId: string,
     @Query('projId') projId: string,
     @Query('envId') envId: string,
-    @Body() body: RevertDraftDto,
   ) {
     return this.service.revertDraft(flagKey, orgId, projId, envId, body);
   }

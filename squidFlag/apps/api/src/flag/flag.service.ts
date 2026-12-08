@@ -285,6 +285,7 @@ export class FlagService {
     orgId: string,
     projId: string,
     envId: string,
+    enabled?: boolean,
   ): Promise<{ flags: unknown[]; configs: unknown[] }> {
     const resolvedOrgId = await this.resolveOrganizationId(orgId, projId);
 
@@ -302,25 +303,44 @@ export class FlagService {
     if (!env) {
       throw new NotFoundException('Environment not found');
     }
+    const configWhere: Prisma.FlagEnvironmentConfigWhereInput = {
+      organizationId: resolvedOrgId,
+      projectId: projId,
+      environmentId: env.id,
+      flag: {
+        archivedAt: null,
+      },
+    };
+    let flagIds: string[] = [];
+    const enabledConfigs = await this.prisma.flagEnvironmentConfig.findMany({
+      where: {
+        ...configWhere,
+        enabled,
+      },
+      select: {
+        flagId: true,
+      },
+    });
+    flagIds = enabledConfigs.map((c) => c.flagId);
     const flags = await this.prisma.featureFlag.findMany({
       where: {
         organizationId: resolvedOrgId,
         projectId: projId,
         archivedAt: null,
+        ...(enabled !== undefined && flagIds.length > 0
+          ? {
+              id: {
+                in: flagIds,
+              },
+            }
+          : {}),
       },
       orderBy: {
         createdAt: 'desc',
       },
     });
     const configs = await this.prisma.flagEnvironmentConfig.findMany({
-      where: {
-        organizationId: resolvedOrgId,
-        projectId: projId,
-        environmentId: env.id,
-        flag: {
-          archivedAt: null,
-        },
-      },
+      where: enabled !== undefined ? { ...configWhere, enabled } : configWhere,
       include: {
         flag: true,
         flagRules: {
