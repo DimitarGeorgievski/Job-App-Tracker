@@ -103,6 +103,40 @@ interface RuleUpdateResponse {
 interface ArchiveResponse {
   success: boolean;
 }
+interface ConfigurationComparisonResponse {
+  projectId: string;
+  comparisonMode: 'across-environments';
+  results: {
+    flagKey: string;
+    flagName: string;
+    environments: (
+      | {
+          environmentId: string;
+          environmentKey: string;
+          environmentName: string;
+          configured: true;
+          enabled: boolean;
+          defaultValue: boolean;
+        }
+      | {
+          environmentId: string;
+          environmentKey: string;
+          environmentName: string;
+          configured: false;
+        }
+    )[];
+    differences?: {
+      enabled?: {
+        values: Record<string, boolean>;
+        note: string;
+      };
+      defaultValue?: {
+        values: Record<string, boolean>;
+        note: string;
+      };
+    };
+  }[];
+}
 
 function createFlagDto(
   overrides: Partial<{
@@ -312,7 +346,459 @@ describe('FlagController (e2e)', () => {
       expect(result.statusCode).toBe(HttpStatus.BAD_REQUEST);
     });
   });
+  describe('GET /flags/comparison', () => {
+    let createdFlagIds: string[] = [];
+    let createdEnvironmentIds: string[] = [];
 
+    const comparisonUrl = () =>
+      `/flags/comparison?orgId=${E2E_FIXTURES.organization.id}&projId=${E2E_FIXTURES.project.id}`;
+
+    const uniqueKey = (prefix: string) =>
+      `${prefix}-${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+
+    beforeEach(() => {
+      createdFlagIds = [];
+      createdEnvironmentIds = [];
+    });
+
+    afterEach(async () => {
+      if (createdFlagIds.length > 0) {
+        await prisma.flagEnvironmentConfig.deleteMany({
+          where: {
+            flagId: {
+              in: createdFlagIds,
+            },
+          },
+        });
+
+        await prisma.featureFlag.deleteMany({
+          where: {
+            id: {
+              in: createdFlagIds,
+            },
+          },
+        });
+      }
+
+      if (createdEnvironmentIds.length > 0) {
+        await prisma.flagEnvironmentConfig.deleteMany({
+          where: {
+            environmentId: {
+              in: createdEnvironmentIds,
+            },
+          },
+        });
+
+        await prisma.environment.deleteMany({
+          where: {
+            id: {
+              in: createdEnvironmentIds,
+            },
+          },
+        });
+      }
+    });
+
+    async function createComparisonFlag(
+      key: string,
+      enabled: boolean,
+      defaultValue: boolean,
+    ): Promise<string> {
+      const result = await app.inject({
+        method: 'POST',
+        url:
+          `/flags?orgId=${E2E_FIXTURES.organization.id}` +
+          `&projId=${E2E_FIXTURES.project.id}` +
+          `&envId=${E2E_FIXTURES.environment.id}`,
+        body: createFlagDto({
+          name: key,
+          key,
+          enabled,
+          defaultValue,
+        }),
+        headers: headers(),
+      });
+
+      expect(result.statusCode).toBe(HttpStatus.CREATED);
+
+      const flag = await prisma.featureFlag.findFirstOrThrow({
+        where: {
+          organizationId: E2E_FIXTURES.organization.id,
+          projectId: E2E_FIXTURES.project.id,
+          key,
+        },
+        select: {
+          id: true,
+        },
+      });
+
+      createdFlagIds.push(flag.id);
+
+      return flag.id;
+    }
+
+    async function createComparisonEnvironment(
+      key?: string,
+    ): Promise<{ id: string; key: string; name: string }> {
+      const environmentKey = key ?? uniqueKey('comparison-env');
+
+      const environment = await prisma.environment.create({
+        data: {
+          id: randomUUID(),
+          organizationId: E2E_FIXTURES.organization.id,
+          projectId: E2E_FIXTURES.project.id,
+          key: environmentKey,
+          name: environmentKey,
+          draftRevision: 0,
+        },
+        select: {
+          id: true,
+          key: true,
+          name: true,
+        },
+      });
+
+      createdEnvironmentIds.push(environment.id);
+
+      return environment;
+    }
+
+    async function createEnvironmentConfig(
+      flagId: string,
+      environmentId: string,
+      enabled: boolean,
+      defaultValue: boolean,
+    ): Promise<void> {
+      await prisma.flagEnvironmentConfig.create({
+        data: {
+          id: randomUUID(),
+          organizationId: E2E_FIXTURES.organization.id,
+          projectId: E2E_FIXTURES.project.id,
+          environmentId,
+          flagId,
+          enabled,
+          defaultValue,
+        },
+      });
+    }
+
+    async function getComparison(cookie = headers().cookie): Promise<{
+      statusCode: number;
+      body: ConfigurationComparisonResponse;
+    }> {
+      const result = await app.inject({
+        method: 'GET',
+        url: comparisonUrl(),
+        headers: {
+          cookie,
+          origin: E2E_ORIGIN,
+        },
+      });
+
+      return {
+        statusCode: result.statusCode,
+        body:
+          result.statusCode === Number(HttpStatus.OK)
+            ? result.json<ConfigurationComparisonResponse>()
+            : ({} as ConfigurationComparisonResponse),
+      };
+    }
+
+    it('returns configurations when environments have identical values', async () => {
+      const baseEnvironment = await prisma.environment.findUniqueOrThrow({
+        where: {
+          id: E2E_FIXTURES.environment.id,
+        },
+        select: {
+          id: true,
+          key: true,
+        },
+      });
+
+      const secondEnvironment = await createComparisonEnvironment();
+
+      const flagKey = uniqueKey('comparison-same');
+      const flagId = await createComparisonFlag(flagKey, true, false);
+
+      await createEnvironmentConfig(flagId, secondEnvironment.id, true, false);
+
+      const { statusCode, body } = await getComparison();
+
+      expect(statusCode).toBe(HttpStatus.OK);
+      expect(body.projectId).toBe(E2E_FIXTURES.project.id);
+      expect(body.comparisonMode).toBe('across-environments');
+
+      const flag = body.results.find((item) => item.flagKey === flagKey);
+
+      expect(flag).toBeDefined();
+      expect(flag?.environments).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            environmentId: baseEnvironment.id,
+            configured: true,
+            enabled: true,
+            defaultValue: false,
+          }),
+          expect.objectContaining({
+            environmentId: secondEnvironment.id,
+            configured: true,
+            enabled: true,
+            defaultValue: false,
+          }),
+        ]),
+      );
+
+      expect(flag?.differences).toBeUndefined();
+    });
+
+    it('reports different enabled values across environments', async () => {
+      const baseEnvironment = await prisma.environment.findUniqueOrThrow({
+        where: {
+          id: E2E_FIXTURES.environment.id,
+        },
+        select: {
+          id: true,
+          key: true,
+        },
+      });
+
+      const secondEnvironment = await createComparisonEnvironment();
+
+      const flagKey = uniqueKey('comparison-enabled');
+      const flagId = await createComparisonFlag(flagKey, true, false);
+
+      await createEnvironmentConfig(flagId, secondEnvironment.id, false, false);
+
+      const { statusCode, body } = await getComparison();
+
+      expect(statusCode).toBe(HttpStatus.OK);
+
+      const flag = body.results.find((item) => item.flagKey === flagKey);
+
+      expect(flag?.differences?.enabled).toEqual({
+        values: {
+          [baseEnvironment.key]: true,
+          [secondEnvironment.key]: false,
+        },
+        note: 'Environments differ on enabled state',
+      });
+
+      expect(flag?.differences?.defaultValue).toBeUndefined();
+    });
+
+    it('reports different defaultValue values across environments', async () => {
+      const baseEnvironment = await prisma.environment.findUniqueOrThrow({
+        where: {
+          id: E2E_FIXTURES.environment.id,
+        },
+        select: {
+          id: true,
+          key: true,
+        },
+      });
+
+      const secondEnvironment = await createComparisonEnvironment();
+
+      const flagKey = uniqueKey('comparison-default');
+      const flagId = await createComparisonFlag(flagKey, true, false);
+
+      await createEnvironmentConfig(flagId, secondEnvironment.id, true, true);
+
+      const { statusCode, body } = await getComparison();
+
+      expect(statusCode).toBe(HttpStatus.OK);
+
+      const flag = body.results.find((item) => item.flagKey === flagKey);
+
+      expect(flag?.differences?.enabled).toBeUndefined();
+
+      expect(flag?.differences?.defaultValue).toEqual({
+        values: {
+          [baseEnvironment.key]: false,
+          [secondEnvironment.key]: true,
+        },
+        note: 'Environments differ on default value state',
+      });
+    });
+
+    it('reports both enabled and defaultValue differences', async () => {
+      const baseEnvironment = await prisma.environment.findUniqueOrThrow({
+        where: {
+          id: E2E_FIXTURES.environment.id,
+        },
+        select: {
+          id: true,
+          key: true,
+        },
+      });
+
+      const secondEnvironment = await createComparisonEnvironment();
+
+      const flagKey = uniqueKey('comparison-both');
+      const flagId = await createComparisonFlag(flagKey, true, false);
+
+      await createEnvironmentConfig(flagId, secondEnvironment.id, false, true);
+
+      const { statusCode, body } = await getComparison();
+
+      expect(statusCode).toBe(HttpStatus.OK);
+
+      const flag = body.results.find((item) => item.flagKey === flagKey);
+
+      expect(flag?.differences?.enabled?.values).toEqual({
+        [baseEnvironment.key]: true,
+        [secondEnvironment.key]: false,
+      });
+
+      expect(flag?.differences?.defaultValue?.values).toEqual({
+        [baseEnvironment.key]: false,
+        [secondEnvironment.key]: true,
+      });
+    });
+
+    it('represents missing environment configuration explicitly', async () => {
+      const missingEnvironment = await createComparisonEnvironment();
+
+      const flagKey = uniqueKey('comparison-missing');
+      await createComparisonFlag(flagKey, true, false);
+
+      const { statusCode, body } = await getComparison();
+
+      expect(statusCode).toBe(HttpStatus.OK);
+
+      const flag = body.results.find((item) => item.flagKey === flagKey);
+
+      const missingConfig = flag?.environments.find(
+        (environment) => environment.environmentId === missingEnvironment.id,
+      );
+
+      expect(missingConfig).toEqual({
+        environmentId: missingEnvironment.id,
+        environmentKey: missingEnvironment.key,
+        environmentName: missingEnvironment.name,
+        configured: false,
+      });
+
+      expect(flag?.differences).toBeUndefined();
+    });
+
+    it('excludes archived environments from comparison', async () => {
+      const archivedEnvironment = await createComparisonEnvironment();
+
+      const flagKey = uniqueKey('comparison-archived-env');
+      const flagId = await createComparisonFlag(flagKey, true, false);
+
+      await createEnvironmentConfig(
+        flagId,
+        archivedEnvironment.id,
+        false,
+        true,
+      );
+
+      await prisma.environment.update({
+        where: {
+          id: archivedEnvironment.id,
+        },
+        data: {
+          archivedAt: new Date(),
+        },
+      });
+
+      const { statusCode, body } = await getComparison();
+
+      expect(statusCode).toBe(HttpStatus.OK);
+
+      const flag = body.results.find((item) => item.flagKey === flagKey);
+
+      expect(
+        flag?.environments.some(
+          (environment) => environment.environmentId === archivedEnvironment.id,
+        ),
+      ).toBe(false);
+    });
+
+    it('excludes archived flags from comparison', async () => {
+      const flagKey = uniqueKey('comparison-archived-flag');
+      const flagId = await createComparisonFlag(flagKey, true, false);
+
+      await prisma.featureFlag.update({
+        where: {
+          id: flagId,
+        },
+        data: {
+          archivedAt: new Date(),
+        },
+      });
+
+      const { statusCode, body } = await getComparison();
+
+      expect(statusCode).toBe(HttpStatus.OK);
+      expect(body.results.some((item) => item.flagKey === flagKey)).toBe(false);
+    });
+
+    it('returns environments and flags in deterministic order', async () => {
+      await createComparisonEnvironment('comparison-order-z');
+      await createComparisonEnvironment('comparison-order-a');
+
+      await createComparisonFlag(uniqueKey('comparison-order-z'), true, false);
+      await createComparisonFlag(uniqueKey('comparison-order-a'), true, false);
+
+      const { statusCode, body } = await getComparison();
+
+      expect(statusCode).toBe(HttpStatus.OK);
+
+      const firstFlag = body.results[0];
+
+      expect(firstFlag).toBeDefined();
+
+      const environmentKeys =
+        firstFlag?.environments.map(
+          (environment) => environment.environmentKey,
+        ) ?? [];
+
+      expect(environmentKeys).toEqual([...environmentKeys].sort());
+
+      const flagKeys = body.results.map((flag) => flag.flagKey);
+
+      expect(flagKeys).toEqual([...flagKeys].sort());
+
+      for (const flag of body.results) {
+        expect(
+          flag.environments.map((environment) => environment.environmentKey),
+        ).toEqual(environmentKeys);
+      }
+    });
+
+    it('returns 401 when not authenticated', async () => {
+      const result = await app.inject({
+        method: 'GET',
+        url: comparisonUrl(),
+      });
+
+      expect(result.statusCode).toBe(HttpStatus.UNAUTHORIZED);
+    });
+
+    it('allows users with flag:view permission', async () => {
+      const { statusCode } = await getComparison(viewerCookie);
+
+      expect(statusCode).toBe(HttpStatus.OK);
+    });
+
+    it("does not allow Org B to compare Org A's project", async () => {
+      const result = await app.inject({
+        method: 'GET',
+        url:
+          `/flags/comparison?orgId=${E2E_FIXTURES.orgB.id}` +
+          `&projId=${E2E_FIXTURES.project.id}`,
+        headers: {
+          cookie: orgBCookie,
+          origin: E2E_ORIGIN,
+        },
+      });
+
+      expect(result.statusCode).toBe(HttpStatus.NOT_FOUND);
+    });
+  });
   describe('GET /flags', () => {
     it('lists flags for an organization', async () => {
       await app.inject({

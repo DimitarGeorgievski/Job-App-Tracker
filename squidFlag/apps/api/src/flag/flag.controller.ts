@@ -65,6 +65,15 @@ export class FlagController {
     return this.service.listFlags(orgId, projId, envId, enabledFilter);
   }
 
+  @Get('comparison')
+  @RequireOrgPermission('flag:view')
+  async comparison(
+    @Query('orgId') orgId: string,
+    @Query('projId') projId: string,
+  ) {
+    return this.service.compareConfigurations(orgId, projId);
+  }
+
   @Get(':flagKey')
   @RequireOrgPermission('flag:view')
   async detail(

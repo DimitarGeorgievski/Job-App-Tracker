@@ -27,6 +27,13 @@ import {
   LOCK_RELEASE_SCRIPT,
 } from './scripts/publish-lock.script';
 import { POINTER_WATERMARK_SCRIPT } from './scripts/snapshot-pointer.script';
+import {
+  ConfigurationComparisonResponse,
+  ConfiguredEnvironmentComparison,
+  EnvironmentConfigurationComparison,
+  FlagConfigurationComparison,
+  FlagConfigurationDifferences,
+} from './types/flag.type';
 
 @Injectable()
 export class FlagService {
@@ -356,6 +363,169 @@ export class FlagService {
     };
   }
 
+  async compareConfigurations(
+    orgId: string,
+    projId: string,
+  ): Promise<ConfigurationComparisonResponse> {
+    const resolvedOrgId = await this.resolveOrganizationId(orgId, projId);
+
+    const environments = await this.prisma.environment.findMany({
+      where: {
+        organizationId: resolvedOrgId,
+        projectId: projId,
+        archivedAt: null,
+      },
+      select: {
+        id: true,
+        key: true,
+        name: true,
+      },
+      orderBy: [{ key: 'asc' }, { id: 'asc' }],
+    });
+
+    const flags = await this.prisma.featureFlag.findMany({
+      where: {
+        organizationId: resolvedOrgId,
+        projectId: projId,
+        archivedAt: null,
+      },
+      select: {
+        id: true,
+        key: true,
+        name: true,
+      },
+      orderBy: [{ key: 'asc' }, { id: 'asc' }],
+    });
+
+    if (flags.length === 0) {
+      return {
+        projectId: projId,
+        comparisonMode: 'across-environments',
+        results: [],
+      };
+    }
+
+    const envIds = environments.map((environment) => environment.id);
+    const flagIds = flags.map((flag) => flag.id);
+
+    const configs =
+      envIds.length > 0
+        ? await this.prisma.flagEnvironmentConfig.findMany({
+            where: {
+              organizationId: resolvedOrgId,
+              projectId: projId,
+              environmentId: {
+                in: envIds,
+              },
+              flag: {
+                id: {
+                  in: flagIds,
+                },
+                archivedAt: null,
+              },
+            },
+            select: {
+              environmentId: true,
+              flagId: true,
+              enabled: true,
+              defaultValue: true,
+            },
+          })
+        : [];
+
+    const configMap = new Map<
+      string,
+      Map<string, { enabled: boolean; defaultValue: boolean }>
+    >();
+
+    for (const config of configs) {
+      let environmentConfigs = configMap.get(config.environmentId);
+
+      if (!environmentConfigs) {
+        environmentConfigs = new Map();
+        configMap.set(config.environmentId, environmentConfigs);
+      }
+
+      environmentConfigs.set(config.flagId, {
+        enabled: config.enabled,
+        defaultValue: config.defaultValue,
+      });
+    }
+
+    const results: FlagConfigurationComparison[] = flags.map((flag) => {
+      const configurations: EnvironmentConfigurationComparison[] =
+        environments.map((environment) => {
+          const config = configMap.get(environment.id)?.get(flag.id);
+
+          if (!config) {
+            return {
+              environmentId: environment.id,
+              environmentKey: environment.key,
+              environmentName: environment.name,
+              configured: false,
+            };
+          }
+
+          return {
+            environmentId: environment.id,
+            environmentKey: environment.key,
+            environmentName: environment.name,
+            configured: true,
+            enabled: config.enabled,
+            defaultValue: config.defaultValue,
+          };
+        });
+
+      const configuredEnvironments = configurations.filter(
+        (configuration): configuration is ConfiguredEnvironmentComparison =>
+          configuration.configured,
+      );
+
+      const enabledValues: Record<string, boolean> = {};
+      const defaultValueValues: Record<string, boolean> = {};
+
+      for (const configuration of configuredEnvironments) {
+        enabledValues[configuration.environmentKey] = configuration.enabled;
+
+        defaultValueValues[configuration.environmentKey] =
+          configuration.defaultValue;
+      }
+
+      const enabledDiffers = new Set(Object.values(enabledValues)).size > 1;
+
+      const defaultValueDiffers =
+        new Set(Object.values(defaultValueValues)).size > 1;
+
+      const differences: FlagConfigurationDifferences = {};
+
+      if (enabledDiffers) {
+        differences.enabled = {
+          values: enabledValues,
+          note: 'Environments differ on enabled state',
+        };
+      }
+
+      if (defaultValueDiffers) {
+        differences.defaultValue = {
+          values: defaultValueValues,
+          note: 'Environments differ on default value state',
+        };
+      }
+
+      return {
+        flagKey: flag.key,
+        flagName: flag.name,
+        environments: configurations,
+        ...(Object.keys(differences).length > 0 ? { differences } : {}),
+      };
+    });
+
+    return {
+      projectId: projId,
+      comparisonMode: 'across-environments',
+      results,
+    };
+  }
   async getFlag(
     flagKey: string,
     orgId: string,
