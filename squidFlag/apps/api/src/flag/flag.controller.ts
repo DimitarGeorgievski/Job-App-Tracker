@@ -16,6 +16,7 @@ import { FlagService } from './flag.service';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { CreateFlagDto } from './dto/create-flag.dto';
 import { UpdateFlagDto } from './dto/update-flag.dto';
+import { BatchUpdateEnvConfigDto } from './dto/batch-update-env-config.dto';
 import { CreateRuleDto } from './dto/create-rule.dto';
 import { UpdateRuleDto } from './dto/update-rule.dto';
 import { RevertDraftDto } from './dto/update-flag.dto';
@@ -72,6 +73,17 @@ export class FlagController {
     @Query('projId') projId: string,
   ) {
     return this.service.compareConfigurations(orgId, projId);
+  }
+
+  @Patch('batch-update')
+  @RequireOrgPermission('flag:edit')
+  async batchUpdate(
+    @Query('orgId') orgId: string,
+    @Query('projId') projId: string,
+    @Body() body: BatchUpdateEnvConfigDto,
+    @CurrentUser() user: { sub: string },
+  ) {
+    return this.service.batchUpdateEnvConfig(orgId, projId, body, user.sub);
   }
 
   @Get(':flagKey')

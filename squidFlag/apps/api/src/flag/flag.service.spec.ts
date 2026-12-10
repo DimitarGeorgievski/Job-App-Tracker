@@ -11,6 +11,7 @@ import type {
   FlagEnvironmentConfig,
   Project,
 } from 'generated/prisma/client';
+import { type BatchUpdateEnvConfigDto } from './dto/batch-update-env-config.dto';
 
 const organizationId = '0197f8c0-1234-7abc-8def-0123456789ab';
 const projectId = '0197f8c0-1234-7abc-8def-0123456789ac';
@@ -34,6 +35,31 @@ function makeProject(): Project {
     archivedAt: null,
   };
 }
+function makeBatchUpdateDto(
+  overrides: Partial<BatchUpdateEnvConfigDto> = {},
+): BatchUpdateEnvConfigDto {
+  return {
+    projectId,
+    flagKeys: ['feature-a'],
+    updates: [
+      {
+        environmentId: 'env-1',
+        enabled: false,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function setupBatchData(
+  environments: Environment[],
+  flags: FeatureFlag[],
+  configs: FlagEnvironmentConfig[],
+): void {
+  mockPrismaService.environment.findMany.mockResolvedValue(environments);
+  mockPrismaService.featureFlag.findMany.mockResolvedValue(flags);
+  mockPrismaService.flagEnvironmentConfig.findMany.mockResolvedValue(configs);
+}
 
 function makeEnvironment(id: string, key: string, name: string): Environment {
   const now = new Date();
@@ -50,7 +76,15 @@ function makeEnvironment(id: string, key: string, name: string): Environment {
     archivedAt: null,
   };
 }
-
+function makeEnvironmentWithRevision(
+  environment: Environment,
+  draftRevision: number,
+): Environment {
+  return {
+    ...environment,
+    draftRevision,
+  };
+}
 function makeFlag(id: string, key: string, name: string): FeatureFlag {
   const now = new Date();
 
@@ -107,7 +141,9 @@ beforeEach(() => {
   mockLogger = mockDeep<PinoLogger>();
 
   mockPrismaService.project.findFirst.mockResolvedValue(makeProject());
-
+  mockPrismaService.$transaction.mockImplementation(async (callback) =>
+    callback(mockPrismaService),
+  );
   mockPrismaService.organization.findFirst.mockResolvedValue({
     id: organizationId,
     name: 'Test Organization',
@@ -123,6 +159,526 @@ beforeEach(() => {
     mockRedisService,
     mockLogger,
   );
+});
+
+describe('FlagService — batchUpdateEnvConfig', () => {
+  const development = makeEnvironment('env-1', 'development', 'Development');
+
+  const production = makeEnvironment('env-2', 'production', 'Production');
+
+  const flagA = makeFlag('flag-1', 'feature-a', 'Feature A');
+  const flagB = makeFlag('flag-2', 'feature-b', 'Feature B');
+
+  it('should update multiple flags across multiple environments', async () => {
+    const configs = [
+      makeConfig('config-1', flagA.id, development.id, true, false),
+      makeConfig('config-2', flagB.id, development.id, true, false),
+      makeConfig('config-3', flagA.id, production.id, true, false),
+      makeConfig('config-4', flagB.id, production.id, true, false),
+    ];
+
+    setupBatchData([development, production], [flagA, flagB], configs);
+
+    mockPrismaService.flagEnvironmentConfig.updateMany.mockResolvedValue({
+      count: 1,
+    });
+
+    mockPrismaService.environment.update
+      .mockResolvedValueOnce(makeEnvironmentWithRevision(development, 1))
+      .mockResolvedValueOnce(makeEnvironmentWithRevision(development, 1));
+
+    const dto = makeBatchUpdateDto({
+      flagKeys: ['feature-a', 'feature-b'],
+      updates: [
+        {
+          environmentId: development.id,
+          enabled: false,
+        },
+        {
+          environmentId: production.id,
+          defaultValue: true,
+        },
+      ],
+    });
+
+    const result = await service.batchUpdateEnvConfig(
+      organizationId,
+      projectId,
+      dto,
+      'user-1',
+    );
+
+    expect(result.projectId).toBe(projectId);
+    expect(result.updatedCount).toBe(4);
+    expect(result.updatedEnvironments).toHaveLength(2);
+
+    const developmentResult = result.updatedEnvironments.find(
+      (environment) => environment.environmentId === development.id,
+    );
+
+    const productionResult = result.updatedEnvironments.find(
+      (environment) => environment.environmentId === production.id,
+    );
+
+    expect(developmentResult?.draftRevision).toBe(1);
+    expect(developmentResult?.updatedFlags).toEqual([
+      {
+        flagKey: 'feature-a',
+        changedFields: ['enabled'],
+      },
+      {
+        flagKey: 'feature-b',
+        changedFields: ['enabled'],
+      },
+    ]);
+
+    expect(productionResult?.draftRevision).toBe(1);
+    expect(productionResult?.updatedFlags).toEqual([
+      {
+        flagKey: 'feature-a',
+        changedFields: ['defaultValue'],
+      },
+      {
+        flagKey: 'feature-b',
+        changedFields: ['defaultValue'],
+      },
+    ]);
+
+    expect(
+      mockPrismaService.flagEnvironmentConfig.updateMany.mock.calls,
+    ).toHaveLength(4);
+
+    expect(mockPrismaService.environment.update.mock.calls).toHaveLength(2);
+
+    expect(mockPrismaService.auditLog.create.mock.calls).toHaveLength(2);
+  });
+
+  it('should update only enabled and preserve defaultValue', async () => {
+    setupBatchData(
+      [development],
+      [flagA],
+      [makeConfig('config-1', flagA.id, development.id, true, false)],
+    );
+
+    mockPrismaService.flagEnvironmentConfig.updateMany.mockResolvedValue({
+      count: 1,
+    });
+
+    mockPrismaService.environment.update.mockResolvedValue(
+      makeEnvironmentWithRevision(development, 1),
+    );
+
+    const result = await service.batchUpdateEnvConfig(
+      organizationId,
+      projectId,
+      makeBatchUpdateDto({
+        updates: [
+          {
+            environmentId: development.id,
+            enabled: false,
+          },
+        ],
+      }),
+      'user-1',
+    );
+
+    expect(result.updatedCount).toBe(1);
+    expect(result.updatedEnvironments[0]?.updatedFlags[0]).toEqual({
+      flagKey: 'feature-a',
+      changedFields: ['enabled'],
+    });
+
+    expect(
+      mockPrismaService.flagEnvironmentConfig.updateMany.mock.calls[0]?.[0]
+        ?.data,
+    ).toEqual({
+      enabled: false,
+    });
+  });
+
+  it('should update only defaultValue and preserve enabled', async () => {
+    setupBatchData(
+      [development],
+      [flagA],
+      [makeConfig('config-1', flagA.id, development.id, true, false)],
+    );
+
+    mockPrismaService.flagEnvironmentConfig.updateMany.mockResolvedValue({
+      count: 1,
+    });
+
+    mockPrismaService.environment.update.mockResolvedValue(
+      makeEnvironmentWithRevision(development, 1),
+    );
+
+    const result = await service.batchUpdateEnvConfig(
+      organizationId,
+      projectId,
+      makeBatchUpdateDto({
+        updates: [
+          {
+            environmentId: development.id,
+            defaultValue: true,
+          },
+        ],
+      }),
+      'user-1',
+    );
+
+    expect(result.updatedCount).toBe(1);
+    expect(result.updatedEnvironments[0]?.updatedFlags[0]).toEqual({
+      flagKey: 'feature-a',
+      changedFields: ['defaultValue'],
+    });
+
+    expect(
+      mockPrismaService.flagEnvironmentConfig.updateMany.mock.calls[0]?.[0]
+        ?.data,
+    ).toEqual({
+      defaultValue: true,
+    });
+  });
+
+  it('should return zero updates when all requested values are unchanged', async () => {
+    setupBatchData(
+      [development],
+      [flagA],
+      [makeConfig('config-1', flagA.id, development.id, true, false)],
+    );
+
+    const result = await service.batchUpdateEnvConfig(
+      organizationId,
+      projectId,
+      makeBatchUpdateDto({
+        updates: [
+          {
+            environmentId: development.id,
+            enabled: true,
+            defaultValue: false,
+          },
+        ],
+      }),
+      'user-1',
+    );
+
+    expect(result).toEqual({
+      projectId,
+      updatedCount: 0,
+      updatedEnvironments: [],
+    });
+
+    expect(
+      mockPrismaService.flagEnvironmentConfig.updateMany.mock.calls,
+    ).toHaveLength(0);
+
+    expect(mockPrismaService.environment.update.mock.calls).toHaveLength(0);
+    expect(mockPrismaService.auditLog.create.mock.calls).toHaveLength(0);
+  });
+
+  it('should increment draftRevision only once per affected environment', async () => {
+    setupBatchData(
+      [development],
+      [flagA, flagB],
+      [
+        makeConfig('config-1', flagA.id, development.id, true, false),
+        makeConfig('config-2', flagB.id, development.id, true, false),
+      ],
+    );
+
+    mockPrismaService.flagEnvironmentConfig.updateMany.mockResolvedValue({
+      count: 1,
+    });
+
+    mockPrismaService.environment.update.mockResolvedValue(
+      makeEnvironmentWithRevision(development, 1),
+    );
+
+    const result = await service.batchUpdateEnvConfig(
+      organizationId,
+      projectId,
+      makeBatchUpdateDto({
+        flagKeys: ['feature-a', 'feature-b'],
+        updates: [
+          {
+            environmentId: development.id,
+            enabled: false,
+          },
+        ],
+      }),
+      'user-1',
+    );
+
+    expect(result.updatedCount).toBe(2);
+
+    expect(
+      mockPrismaService.flagEnvironmentConfig.updateMany.mock.calls,
+    ).toHaveLength(2);
+
+    expect(mockPrismaService.environment.update.mock.calls).toHaveLength(1);
+
+    expect(mockPrismaService.environment.update.mock.calls[0]?.[0]).toEqual(
+      expect.objectContaining({
+        where: {
+          id: development.id,
+        },
+        data: {
+          draftRevision: {
+            increment: 1,
+          },
+        },
+      }),
+    );
+  });
+
+  it('should preserve individual changedFields for each flag', async () => {
+    setupBatchData(
+      [development],
+      [flagA, flagB],
+      [
+        makeConfig('config-1', flagA.id, development.id, true, false),
+        makeConfig('config-2', flagB.id, development.id, true, false),
+      ],
+    );
+
+    mockPrismaService.flagEnvironmentConfig.updateMany.mockResolvedValue({
+      count: 1,
+    });
+
+    mockPrismaService.environment.update.mockResolvedValue(
+      makeEnvironmentWithRevision(development, 1),
+    );
+
+    const result = await service.batchUpdateEnvConfig(
+      organizationId,
+      projectId,
+      makeBatchUpdateDto({
+        flagKeys: ['feature-a', 'feature-b'],
+        updates: [
+          {
+            environmentId: development.id,
+            enabled: false,
+            defaultValue: true,
+          },
+        ],
+      }),
+      'user-1',
+    );
+
+    expect(result.updatedEnvironments[0]?.updatedFlags).toEqual([
+      {
+        flagKey: 'feature-a',
+        changedFields: ['enabled', 'defaultValue'],
+      },
+      {
+        flagKey: 'feature-b',
+        changedFields: ['enabled', 'defaultValue'],
+      },
+    ]);
+  });
+
+  it('should reject when a requested flag does not exist', async () => {
+    setupBatchData([development], [], []);
+
+    await expect(
+      service.batchUpdateEnvConfig(
+        organizationId,
+        projectId,
+        makeBatchUpdateDto(),
+        'user-1',
+      ),
+    ).rejects.toThrow('Flags not found');
+
+    expect(
+      mockPrismaService.flagEnvironmentConfig.updateMany.mock.calls,
+    ).toHaveLength(0);
+  });
+
+  it('should reject when a requested environment does not exist', async () => {
+    setupBatchData([], [flagA], []);
+
+    await expect(
+      service.batchUpdateEnvConfig(
+        organizationId,
+        projectId,
+        makeBatchUpdateDto(),
+        'user-1',
+      ),
+    ).rejects.toThrow('Environments not found');
+
+    expect(
+      mockPrismaService.flagEnvironmentConfig.updateMany.mock.calls,
+    ).toHaveLength(0);
+  });
+
+  it('should reject an environment belonging to another project', async () => {
+    const otherProjectEnvironment = {
+      ...development,
+      projectId: 'other-project-id',
+    };
+
+    setupBatchData([otherProjectEnvironment], [flagA], []);
+
+    await expect(
+      service.batchUpdateEnvConfig(
+        organizationId,
+        projectId,
+        makeBatchUpdateDto(),
+        'user-1',
+      ),
+    ).rejects.toThrow(
+      'Some environments do not belong to the requested project',
+    );
+
+    expect(
+      mockPrismaService.flagEnvironmentConfig.updateMany.mock.calls,
+    ).toHaveLength(0);
+  });
+
+  it('should reject archived environments', async () => {
+    const archivedEnvironment = {
+      ...development,
+      archivedAt: new Date(),
+    };
+
+    setupBatchData([archivedEnvironment], [flagA], []);
+
+    await expect(
+      service.batchUpdateEnvConfig(
+        organizationId,
+        projectId,
+        makeBatchUpdateDto(),
+        'user-1',
+      ),
+    ).rejects.toThrow('Archived environments cannot be updated');
+
+    expect(
+      mockPrismaService.flagEnvironmentConfig.updateMany.mock.calls,
+    ).toHaveLength(0);
+  });
+
+  it('should reject when a flag/environment configuration is missing', async () => {
+    setupBatchData([development], [flagA], []);
+
+    await expect(
+      service.batchUpdateEnvConfig(
+        organizationId,
+        projectId,
+        makeBatchUpdateDto(),
+        'user-1',
+      ),
+    ).rejects.toThrow('Configuration not found');
+
+    expect(
+      mockPrismaService.flagEnvironmentConfig.updateMany.mock.calls,
+    ).toHaveLength(0);
+
+    expect(mockPrismaService.environment.update.mock.calls).toHaveLength(0);
+    expect(mockPrismaService.auditLog.create.mock.calls).toHaveLength(0);
+  });
+
+  it('should reject when the body projectId differs from the requested project', async () => {
+    await expect(
+      service.batchUpdateEnvConfig(
+        organizationId,
+        projectId,
+        makeBatchUpdateDto({
+          projectId: '0197f8c0-1234-7abc-8def-012345678999',
+        }),
+        'user-1',
+      ),
+    ).rejects.toThrow('Body projectId does not match query projId');
+
+    expect(mockPrismaService.$transaction.mock.calls).toHaveLength(0);
+  });
+
+  it('should write one audit record per affected environment', async () => {
+    setupBatchData(
+      [development, production],
+      [flagA],
+      [
+        makeConfig('config-1', flagA.id, development.id, true, false),
+        makeConfig('config-2', flagA.id, production.id, true, false),
+      ],
+    );
+
+    mockPrismaService.flagEnvironmentConfig.updateMany.mockResolvedValue({
+      count: 1,
+    });
+
+    mockPrismaService.environment.update.mockResolvedValue(
+      makeEnvironmentWithRevision(development, 1),
+    );
+
+    await service.batchUpdateEnvConfig(
+      organizationId,
+      projectId,
+      makeBatchUpdateDto({
+        updates: [
+          {
+            environmentId: development.id,
+            enabled: false,
+          },
+          {
+            environmentId: production.id,
+            defaultValue: true,
+          },
+        ],
+      }),
+      'user-1',
+    );
+
+    expect(mockPrismaService.auditLog.create.mock.calls).toHaveLength(2);
+
+    expect(mockPrismaService.auditLog.create.mock.calls).toContainEqual([
+      expect.objectContaining({
+        data: expect.objectContaining({
+          organizationId,
+          actorUserId: 'user-1',
+          action: 'flag.env_config.updated',
+          targetId: development.id,
+          metadata: expect.objectContaining({
+            environmentId: development.id,
+            flags: [
+              expect.objectContaining({
+                flagKey: 'feature-a',
+              }),
+            ],
+          }),
+        }),
+      }),
+    ]);
+  });
+
+  it('should reject and stop before revision update when configuration update fails', async () => {
+    setupBatchData(
+      [development],
+      [flagA],
+      [makeConfig('config-1', flagA.id, development.id, true, false)],
+    );
+
+    mockPrismaService.flagEnvironmentConfig.updateMany.mockRejectedValue(
+      new Error('Database update failed'),
+    );
+
+    await expect(
+      service.batchUpdateEnvConfig(
+        organizationId,
+        projectId,
+        makeBatchUpdateDto({
+          updates: [
+            {
+              environmentId: development.id,
+              enabled: false,
+            },
+          ],
+        }),
+        'user-1',
+      ),
+    ).rejects.toThrow('Database update failed');
+
+    expect(mockPrismaService.environment.update.mock.calls).toHaveLength(0);
+    expect(mockPrismaService.auditLog.create.mock.calls).toHaveLength(0);
+  });
 });
 
 describe('FlagService — compareConfigurations', () => {

@@ -34,6 +34,7 @@ import {
   FlagConfigurationComparison,
   FlagConfigurationDifferences,
 } from './types/flag.type';
+import { BatchUpdateEnvConfigDto } from './dto/batch-update-env-config.dto';
 
 @Injectable()
 export class FlagService {
@@ -526,6 +527,446 @@ export class FlagService {
       results,
     };
   }
+
+  async batchUpdateEnvConfig(
+    orgId: string,
+    projId: string,
+    dto: BatchUpdateEnvConfigDto,
+    userId: string,
+  ): Promise<{
+    projectId: string;
+    updatedCount: number;
+    updatedEnvironments: Array<{
+      environmentId: string;
+      draftRevision: number;
+      updatedFlags: Array<{
+        flagKey: string;
+        changedFields: string[];
+      }>;
+    }>;
+  }> {
+    const resolvedOrgId = await this.resolveOrganizationId(orgId, projId);
+
+    if (dto.projectId !== projId) {
+      throw new BadRequestException(
+        'Body projectId does not match query projId',
+      );
+    }
+
+    const requestedFlagKeys = dto.flagKeys;
+    const requestedEnvIds = dto.updates.map((update) => update.environmentId);
+
+    if (new Set(requestedFlagKeys).size !== requestedFlagKeys.length) {
+      throw new BadRequestException('Duplicate flag keys are not allowed');
+    }
+
+    if (new Set(requestedEnvIds).size !== requestedEnvIds.length) {
+      throw new BadRequestException(
+        'Duplicate environment IDs are not allowed',
+      );
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const project = await tx.project.findFirst({
+        where: {
+          id: projId,
+          organizationId: resolvedOrgId,
+          archivedAt: null,
+        },
+        select: {
+          id: true,
+        },
+      });
+
+      if (!project) {
+        throw new NotFoundException('Project not found');
+      }
+
+      const requestedEnvironmentRecords = await tx.environment.findMany({
+        where: {
+          id: {
+            in: requestedEnvIds,
+          },
+          organizationId: resolvedOrgId,
+        },
+        select: {
+          id: true,
+          projectId: true,
+          archivedAt: true,
+        },
+      });
+
+      const validateEnvironments = (
+        records: typeof requestedEnvironmentRecords,
+      ): void => {
+        const recordsById = new Map(
+          records.map((record) => [record.id, record]),
+        );
+
+        const missingIds = requestedEnvIds.filter((id) => !recordsById.has(id));
+
+        if (missingIds.length > 0) {
+          throw new NotFoundException(
+            `Environments not found: ${missingIds.join(', ')}`,
+          );
+        }
+
+        const archivedEnvironments = records.filter(
+          (environment) => environment.archivedAt !== null,
+        );
+
+        if (archivedEnvironments.length > 0) {
+          throw new BadRequestException(
+            'Archived environments cannot be updated',
+          );
+        }
+
+        const otherProjectEnvironments = records.filter(
+          (environment) => environment.projectId !== projId,
+        );
+
+        if (otherProjectEnvironments.length > 0) {
+          throw new BadRequestException(
+            'Some environments do not belong to the requested project',
+          );
+        }
+      };
+
+      validateEnvironments(requestedEnvironmentRecords);
+
+      const sortedEnvIds = [...requestedEnvIds].sort();
+
+      for (const envId of sortedEnvIds) {
+        await tx.$queryRaw`
+        SELECT 1
+        FROM "Environment"
+        WHERE id = ${envId}
+        FOR UPDATE
+      `;
+      }
+
+      const lockedEnvironments = await tx.environment.findMany({
+        where: {
+          id: {
+            in: sortedEnvIds,
+          },
+          organizationId: resolvedOrgId,
+        },
+        select: {
+          id: true,
+          projectId: true,
+          archivedAt: true,
+        },
+      });
+
+      validateEnvironments(lockedEnvironments);
+
+      const flags = await tx.featureFlag.findMany({
+        where: {
+          key: {
+            in: requestedFlagKeys,
+          },
+          organizationId: resolvedOrgId,
+          projectId: projId,
+          archivedAt: null,
+        },
+        select: {
+          id: true,
+          key: true,
+        },
+      });
+
+      const flagsByKey = new Map(flags.map((flag) => [flag.key, flag]));
+
+      const missingFlags = requestedFlagKeys.filter(
+        (key) => !flagsByKey.has(key),
+      );
+
+      if (missingFlags.length > 0) {
+        throw new NotFoundException(
+          `Flags not found: ${missingFlags.join(', ')}`,
+        );
+      }
+
+      const flagIds = flags.map((flag) => flag.id);
+
+      const existingConfigs = await tx.flagEnvironmentConfig.findMany({
+        where: {
+          organizationId: resolvedOrgId,
+          projectId: projId,
+          environmentId: {
+            in: sortedEnvIds,
+          },
+          flagId: {
+            in: flagIds,
+          },
+        },
+        select: {
+          environmentId: true,
+          flagId: true,
+          enabled: true,
+          defaultValue: true,
+        },
+      });
+
+      type ConfigValues = {
+        enabled: boolean;
+        defaultValue: boolean;
+      };
+
+      type ChangedField = 'enabled' | 'defaultValue';
+
+      type FlagChange = {
+        flagKey: string;
+        changedFields: ChangedField[];
+        before: ConfigValues;
+        after: ConfigValues;
+      };
+
+      const configsByEnvironment = new Map<string, Map<string, ConfigValues>>();
+
+      for (const config of existingConfigs) {
+        let environmentConfigs = configsByEnvironment.get(config.environmentId);
+
+        if (!environmentConfigs) {
+          environmentConfigs = new Map();
+          configsByEnvironment.set(config.environmentId, environmentConfigs);
+        }
+
+        environmentConfigs.set(config.flagId, {
+          enabled: config.enabled,
+          defaultValue: config.defaultValue,
+        });
+      }
+
+      for (const envId of sortedEnvIds) {
+        const environmentConfigs = configsByEnvironment.get(envId);
+
+        for (const flagKey of requestedFlagKeys) {
+          const flag = flagsByKey.get(flagKey);
+
+          if (!flag) {
+            throw new NotFoundException(`Flag not found: ${flagKey}`);
+          }
+
+          if (!environmentConfigs?.has(flag.id)) {
+            throw new NotFoundException(
+              `Configuration not found for flag ${flagKey} in environment ${envId}`,
+            );
+          }
+        }
+      }
+
+      const changesByEnvironment = new Map<string, Map<string, FlagChange>>();
+
+      for (const update of dto.updates) {
+        const envId = update.environmentId;
+        const environmentConfigs = configsByEnvironment.get(envId);
+
+        if (!environmentConfigs) {
+          throw new NotFoundException('Environment configurations not found');
+        }
+
+        for (const flagKey of requestedFlagKeys) {
+          const flag = flagsByKey.get(flagKey);
+
+          if (!flag) {
+            throw new NotFoundException(`Flag not found: ${flagKey}`);
+          }
+
+          const current = environmentConfigs.get(flag.id);
+
+          if (!current) {
+            throw new NotFoundException(
+              `Configuration not found for flag ${flagKey} in environment ${envId}`,
+            );
+          }
+
+          const next: ConfigValues = {
+            enabled:
+              update.enabled !== undefined ? update.enabled : current.enabled,
+            defaultValue:
+              update.defaultValue !== undefined
+                ? update.defaultValue
+                : current.defaultValue,
+          };
+
+          const changedFields: ChangedField[] = [];
+
+          if (next.enabled !== current.enabled) {
+            changedFields.push('enabled');
+          }
+
+          if (next.defaultValue !== current.defaultValue) {
+            changedFields.push('defaultValue');
+          }
+
+          if (changedFields.length === 0) {
+            continue;
+          }
+
+          let environmentChanges = changesByEnvironment.get(envId);
+
+          if (!environmentChanges) {
+            environmentChanges = new Map();
+            changesByEnvironment.set(envId, environmentChanges);
+          }
+
+          environmentChanges.set(flag.id, {
+            flagKey,
+            changedFields,
+            before: {
+              enabled: current.enabled,
+              defaultValue: current.defaultValue,
+            },
+            after: next,
+          });
+        }
+      }
+
+      if (changesByEnvironment.size === 0) {
+        return {
+          projectId: projId,
+          updatedCount: 0,
+          updatedEnvironments: [],
+        };
+      }
+
+      const updatedEnvironments: Array<{
+        environmentId: string;
+        draftRevision: number;
+        updatedFlags: Array<{
+          flagKey: string;
+          changedFields: string[];
+        }>;
+      }> = [];
+
+      let updatedCount = 0;
+
+      const changedEnvIds = [...changesByEnvironment.keys()].sort();
+
+      for (const envId of changedEnvIds) {
+        const environmentChanges = changesByEnvironment.get(envId);
+
+        if (!environmentChanges) {
+          continue;
+        }
+
+        const sortedFlagChanges = [...environmentChanges.values()].sort(
+          (a, b) => a.flagKey.localeCompare(b.flagKey),
+        );
+
+        for (const change of sortedFlagChanges) {
+          const data: {
+            enabled?: boolean;
+            defaultValue?: boolean;
+          } = {};
+
+          if (change.changedFields.includes('enabled')) {
+            data.enabled = change.after.enabled;
+          }
+
+          if (change.changedFields.includes('defaultValue')) {
+            data.defaultValue = change.after.defaultValue;
+          }
+
+          const flag = flagsByKey.get(change.flagKey);
+
+          if (!flag) {
+            throw new NotFoundException(`Flag not found: ${change.flagKey}`);
+          }
+
+          const updateResult = await tx.flagEnvironmentConfig.updateMany({
+            where: {
+              organizationId: resolvedOrgId,
+              projectId: projId,
+              environmentId: envId,
+              flagId: flag.id,
+              flag: {
+                archivedAt: null,
+              },
+            },
+            data,
+          });
+
+          if (updateResult.count !== 1) {
+            throw new NotFoundException(
+              `Configuration not found for flag ${change.flagKey} in environment ${envId}`,
+            );
+          }
+        }
+
+        const updatedEnvironment = await tx.environment.update({
+          where: {
+            id: envId,
+          },
+          data: {
+            draftRevision: {
+              increment: 1,
+            },
+          },
+          select: {
+            draftRevision: true,
+          },
+        });
+
+        const auditFlags = sortedFlagChanges.map((change) => ({
+          flagKey: change.flagKey,
+          changes: {
+            ...(change.changedFields.includes('enabled')
+              ? {
+                  enabled: {
+                    before: change.before.enabled,
+                    after: change.after.enabled,
+                  },
+                }
+              : {}),
+            ...(change.changedFields.includes('defaultValue')
+              ? {
+                  defaultValue: {
+                    before: change.before.defaultValue,
+                    after: change.after.defaultValue,
+                  },
+                }
+              : {}),
+          },
+        }));
+
+        await tx.auditLog.create({
+          data: {
+            organizationId: resolvedOrgId,
+            actorUserId: userId,
+            actorLabel: userId,
+            action: 'flag.env_config.updated',
+            targetType: 'environment',
+            targetId: envId,
+            metadata: {
+              environmentId: envId,
+              flags: auditFlags,
+            },
+          },
+        });
+
+        updatedCount += sortedFlagChanges.length;
+
+        updatedEnvironments.push({
+          environmentId: envId,
+          draftRevision: updatedEnvironment.draftRevision,
+          updatedFlags: sortedFlagChanges.map((change) => ({
+            flagKey: change.flagKey,
+            changedFields: change.changedFields,
+          })),
+        });
+      }
+
+      return {
+        projectId: projId,
+        updatedCount,
+        updatedEnvironments,
+      };
+    });
+  }
+
   async getFlag(
     flagKey: string,
     orgId: string,
