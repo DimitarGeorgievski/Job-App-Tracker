@@ -239,6 +239,13 @@ export class EnvService {
         );
       }
 
+      await tx.$queryRaw`
+        SELECT 1
+        FROM "Environment"
+        WHERE id = ${environmentId}
+        FOR UPDATE
+      `;
+
       const environment = await tx.environment.findFirst({
         where: {
           id: environmentId,
@@ -251,6 +258,18 @@ export class EnvService {
       }
       if (environment.archivedAt !== null) {
         throw new BadRequestException('Environment is already archived');
+      }
+
+      const activeSnapshot = await tx.publishedSnapshot.findFirst({
+        where: {
+          environmentId: environmentId,
+          status: 'ACTIVE',
+        },
+      });
+      if (activeSnapshot) {
+        throw new BadRequestException(
+          'Cannot archive environment with ACTIVE published snapshot. Unpublish first.',
+        );
       }
 
       const updated = await tx.environment.update({

@@ -26,6 +26,7 @@ import {
   LOCK_ACQUIRE_SCRIPT,
   LOCK_RELEASE_SCRIPT,
 } from './scripts/publish-lock.script';
+import { RENEW_LOCK_SCRIPT } from './scripts/renew-lock.script';
 import { POINTER_WATERMARK_SCRIPT } from './scripts/snapshot-pointer.script';
 import {
   ConfigurationComparisonResponse,
@@ -65,10 +66,17 @@ export class FlagService {
     `;
       const environment = await tx.environment.findUnique({
         where: { id: envId },
-        select: { draftRevision: true },
+        select: {
+          draftRevision: true,
+          archivedAt: true,
+        },
       });
 
-      if (!environment || environment.draftRevision !== draftRevision) {
+      if (
+        !environment ||
+        environment.archivedAt !== null ||
+        environment.draftRevision !== draftRevision
+      ) {
         return null;
       }
 
@@ -2178,6 +2186,12 @@ export class FlagService {
     const OWNER_TOKEN = randomUUID();
     const LOCK_KEY = `publish-lock:${envId}`;
     let lockAcquired = false;
+    let renewalState: 'running' | 'failed/lost' | 'stopped' = 'stopped';
+    let renewalFailed = false;
+    let renewalId: NodeJS.Timeout | null = null;
+    const renewal = {
+      inFlight: null as Promise<void> | null,
+    };
     let lockResult = '';
     const MAX_LOCK_RETRIES = 10;
     let retryCount = 0;
@@ -2204,175 +2218,181 @@ export class FlagService {
         draftRevision: env.draftRevision,
       };
     }
-
-    let existingActive: Awaited<
-      ReturnType<typeof this.getActiveSnapshotIfCurrent>
-    >;
-
     try {
-      existingActive = await this.getActiveSnapshotIfCurrent(
-        env.id,
-        env.draftRevision,
-      );
-    } catch (error) {
-      await this.releasePublishLock(envId, OWNER_TOKEN);
-      throw error;
-    }
+      renewalState = 'running';
 
-    if (existingActive) {
-      await this.releasePublishLock(envId, OWNER_TOKEN);
+      renewalId = setInterval(() => {
+        if (renewalState !== 'running' || renewal.inFlight !== null) {
+          return;
+        }
 
-      return {
-        success: true,
-        publishedSnapshot: existingActive,
-        draftRevision: env.draftRevision,
-      };
-    }
+        renewal.inFlight = (async () => {
+          try {
+            const result = await this.redisService
+              .getClient()
+              .eval(RENEW_LOCK_SCRIPT, 1, LOCK_KEY, OWNER_TOKEN);
 
-    let newVersion: number;
+            if (result !== 1 && result !== '1') {
+              renewalFailed = true;
+              renewalState = 'failed/lost';
+            }
+          } catch (error) {
+            renewalFailed = true;
+            renewalState = 'failed/lost';
 
-    try {
+            this.logger.error(
+              `Failed to renew publish lock for environment ${envId}`,
+              error,
+            );
+          } finally {
+            renewal.inFlight = null;
+          }
+        })();
+      }, 60_000);
+      const existingActive: Awaited<
+        ReturnType<typeof this.getActiveSnapshotIfCurrent>
+      > = await this.getActiveSnapshotIfCurrent(env.id, env.draftRevision);
+
+      if (existingActive) {
+        if (renewal.inFlight !== null) {
+          await renewal.inFlight;
+        }
+
+        if (renewalFailed) {
+          throw new ConflictException('Publish lock was lost');
+        }
+
+        return {
+          success: true,
+          publishedSnapshot: existingActive,
+          draftRevision: env.draftRevision,
+        };
+      }
+
       const maxVersionRow = await this.prisma.publishedSnapshot.findFirst({
         where: { environmentId: env.id },
         select: { version: true },
         orderBy: { version: 'desc' },
       });
 
-      newVersion = (maxVersionRow?.version ?? 0) + 1;
-    } catch (error) {
-      await this.releasePublishLock(envId, OWNER_TOKEN);
-      throw error;
-    }
+      const newVersion: number = (maxVersionRow?.version ?? 0) + 1;
 
-    const storageKey: string = `snapshots/${env.id}/${newVersion}.json`;
+      const storageKey: string = `snapshots/${env.id}/${newVersion}.json`;
 
-    let pendingSnapshot: Prisma.PublishedSnapshotGetPayload<{
-      select: {
-        id: true;
-        version: true;
-        status: true;
-        storageKey: true;
-        checksum: true;
-        sizeBytes: true;
-        draftRevision: true;
-      };
-    }> | null = null;
-    try {
-      pendingSnapshot = await this.prisma.publishedSnapshot.create({
-        data: {
-          organizationId: resolvedOrgId,
-          projectId: projId,
-          environmentId: env.id,
-          version: newVersion,
-          status: 'PENDING',
-          storageKey,
-          checksum,
-          sizeBytes: body.length,
-          draftRevision: env.draftRevision,
-          sourceVersion: undefined,
-          comment: undefined,
-          createdByUserId: userId,
-        },
+      let pendingSnapshot: Prisma.PublishedSnapshotGetPayload<{
         select: {
-          id: true,
-          version: true,
-          status: true,
-          storageKey: true,
-          checksum: true,
-          sizeBytes: true,
-          draftRevision: true,
-        },
-      });
-    } catch (createError) {
-      if (
-        createError instanceof Prisma.PrismaClientKnownRequestError &&
-        createError.code === 'P2002'
-      ) {
-        let freshVersion: number;
-
-        try {
+          id: true;
+          version: true;
+          status: true;
+          storageKey: true;
+          checksum: true;
+          sizeBytes: true;
+          draftRevision: true;
+        };
+      }> | null = null;
+      try {
+        pendingSnapshot = await this.prisma.publishedSnapshot.create({
+          data: {
+            organizationId: resolvedOrgId,
+            projectId: projId,
+            environmentId: env.id,
+            version: newVersion,
+            status: 'PENDING',
+            storageKey,
+            checksum,
+            sizeBytes: body.length,
+            draftRevision: env.draftRevision,
+            sourceVersion: undefined,
+            comment: undefined,
+            createdByUserId: userId,
+          },
+          select: {
+            id: true,
+            version: true,
+            status: true,
+            storageKey: true,
+            checksum: true,
+            sizeBytes: true,
+            draftRevision: true,
+          },
+        });
+      } catch (createError) {
+        if (
+          createError instanceof Prisma.PrismaClientKnownRequestError &&
+          createError.code === 'P2002'
+        ) {
           const freshMax = await this.prisma.publishedSnapshot.findFirst({
             where: { environmentId: env.id },
             select: { version: true },
             orderBy: { version: 'desc' },
           });
 
-          freshVersion = (freshMax?.version ?? 0) + 1;
-        } catch (error) {
-          await this.releasePublishLock(envId, OWNER_TOKEN);
-          throw error;
-        }
-        try {
-          pendingSnapshot = await this.prisma.publishedSnapshot.create({
-            data: {
-              organizationId: resolvedOrgId,
-              projectId: projId,
-              environmentId: env.id,
-              version: freshVersion,
-              status: 'PENDING',
-              storageKey: `snapshots/${env.id}/${freshVersion}.json`,
-              checksum,
-              sizeBytes: body.length,
-              draftRevision: env.draftRevision,
-              sourceVersion: undefined,
-              comment: undefined,
-              createdByUserId: userId,
-            },
-          });
-        } catch (retryError) {
-          if (
-            retryError instanceof Prisma.PrismaClientKnownRequestError &&
-            retryError.code === 'P2002'
-          ) {
-            await this.releasePublishLock(envId, OWNER_TOKEN);
-
-            return {
-              success: false,
-              publishedSnapshot: {
-                id: '',
+          const freshVersion: number = (freshMax?.version ?? 0) + 1;
+          try {
+            pendingSnapshot = await this.prisma.publishedSnapshot.create({
+              data: {
+                organizationId: resolvedOrgId,
+                projectId: projId,
+                environmentId: env.id,
                 version: freshVersion,
-                status: 'FAILED',
+                status: 'PENDING',
                 storageKey: `snapshots/${env.id}/${freshVersion}.json`,
+                checksum,
+                sizeBytes: body.length,
+                draftRevision: env.draftRevision,
+                sourceVersion: undefined,
+                comment: undefined,
+                createdByUserId: userId,
               },
-              draftRevision: env.draftRevision,
-            };
-          } else {
-            await this.releasePublishLock(envId, OWNER_TOKEN);
-            throw retryError;
+            });
+          } catch (retryError) {
+            if (
+              retryError instanceof Prisma.PrismaClientKnownRequestError &&
+              retryError.code === 'P2002'
+            ) {
+              return {
+                success: false,
+                publishedSnapshot: {
+                  id: '',
+                  version: freshVersion,
+                  status: 'FAILED',
+                  storageKey: `snapshots/${env.id}/${freshVersion}.json`,
+                },
+                draftRevision: env.draftRevision,
+              };
+            } else {
+              throw retryError;
+            }
           }
+        } else {
+          throw createError;
         }
-      } else {
-        await this.releasePublishLock(envId, OWNER_TOKEN);
-        throw createError;
       }
-    }
 
-    if (pendingSnapshot === null) {
-      await this.releasePublishLock(envId, OWNER_TOKEN);
-      return {
-        success: false,
-        publishedSnapshot: {
-          id: '',
-          version: newVersion,
-          status: 'FAILED',
-          storageKey: `snapshots/${env.id}/${newVersion}.json`,
-        },
-        draftRevision: env.draftRevision,
-      };
-    }
-
-    let uploadFailed = false;
-    try {
-      if (!this.r2) {
-        throw new Error('R2 service is not available');
+      if (pendingSnapshot === null) {
+        return {
+          success: false,
+          publishedSnapshot: {
+            id: '',
+            version: newVersion,
+            status: 'FAILED',
+            storageKey: `snapshots/${env.id}/${newVersion}.json`,
+          },
+          draftRevision: env.draftRevision,
+        };
       }
-      await this.r2.putObject(pendingSnapshot.storageKey, body);
-    } catch {
-      uploadFailed = true;
-    }
 
-    if (uploadFailed) {
+      let uploadFailed = false;
       try {
+        if (!this.r2) {
+          throw new Error('R2 service is not available');
+        }
+        await this.r2.putObject(pendingSnapshot.storageKey, body);
+      } catch {
+        uploadFailed = true;
+      }
+
+      if (uploadFailed) {
         await this.prisma.publishedSnapshot.updateMany({
           where: {
             id: pendingSnapshot.id,
@@ -2383,106 +2403,24 @@ export class FlagService {
             failureCode: 'R2_UPLOAD_FAILED',
           },
         });
-      } finally {
-        await this.releasePublishLock(envId, OWNER_TOKEN);
+
+        return {
+          success: false,
+          publishedSnapshot: {
+            id: pendingSnapshot.id,
+            version: pendingSnapshot.version,
+            status: 'FAILED',
+            storageKey: pendingSnapshot.storageKey,
+          },
+          draftRevision: env.draftRevision,
+        };
       }
 
-      return {
-        success: false,
-        publishedSnapshot: {
-          id: pendingSnapshot.id,
-          version: pendingSnapshot.version,
-          status: 'FAILED',
-          storageKey: pendingSnapshot.storageKey,
-        },
-        draftRevision: env.draftRevision,
-      };
-    }
+      if (renewal.inFlight !== null) {
+        await renewal.inFlight;
+      }
 
-    try {
-      await this.prisma.$transaction(async (tx) => {
-        await tx.$queryRaw`
-      SELECT 1
-      FROM "Environment"
-      WHERE id = ${env.id}
-      FOR UPDATE
-      `;
-        const currentEnvironment = await tx.environment.findUnique({
-          where: { id: env.id },
-          select: { draftRevision: true },
-        });
-
-        if (
-          !currentEnvironment ||
-          currentEnvironment.draftRevision !== pendingSnapshot.draftRevision
-        ) {
-          throw new ConflictException(
-            'Draft changed during publish. Please publish again.',
-          );
-        }
-        const currentActive = await tx.publishedSnapshot.findFirst({
-          where: {
-            environmentId: env.id,
-            status: 'ACTIVE',
-          },
-          select: {
-            version: true,
-          },
-        });
-
-        if (currentActive && currentActive.version >= pendingSnapshot.version) {
-          throw new Error(
-            `Stale publish: cannot activate version ${pendingSnapshot.version}; current ACTIVE is v${currentActive.version}`,
-          );
-        }
-
-        await tx.publishedSnapshot.updateMany({
-          where: {
-            environmentId: env.id,
-            status: 'ACTIVE',
-            NOT: { id: pendingSnapshot.id },
-          },
-          data: {
-            status: 'SUPERSEDED',
-            failureCode: undefined,
-          },
-        });
-
-        await tx.publishedSnapshot.update({
-          where: { id: pendingSnapshot.id },
-          data: {
-            status: 'ACTIVE',
-            activatedAt: new Date(),
-          },
-        });
-
-        const pointerUpdateResult = await this.redisService
-          .getClient()
-          .eval(
-            POINTER_WATERMARK_SCRIPT,
-            2,
-            `active-snapshot:${env.id}`,
-            `active-snapshot-wm:${env.id}`,
-            pendingSnapshot.version,
-            pendingSnapshot.storageKey,
-          );
-
-        if (
-          !Array.isArray(pointerUpdateResult) ||
-          pointerUpdateResult.length !== 2 ||
-          Number(pointerUpdateResult[0]) !== 0
-        ) {
-          throw new Error('Redis pointer synchronization failed');
-        }
-
-        this.logger.info({
-          envId,
-          version: pendingSnapshot.version,
-          pointerUpdateResult,
-        });
-      });
-    } catch (error) {
-      try {
+      if (renewalFailed) {
         await this.prisma.publishedSnapshot.updateMany({
           where: {
             id: pendingSnapshot.id,
@@ -2490,51 +2428,174 @@ export class FlagService {
           },
           data: {
             status: 'FAILED',
-            failureCode:
-              error instanceof ConflictException
-                ? 'DRAFT_CHANGED'
-                : 'ACTIVATION_FAILED',
+            failureCode: 'LOCK_LOST',
           },
         });
-      } catch (updateError) {
-        this.logger.error(
-          {
-            err: updateError,
-            snapshotId: pendingSnapshot.id,
+
+        return {
+          success: false,
+          publishedSnapshot: {
+            id: pendingSnapshot.id,
+            version: pendingSnapshot.version,
+            status: 'FAILED',
+            storageKey: pendingSnapshot.storageKey,
           },
-          'Failed to mark pending snapshot as FAILED after activation error',
+          draftRevision: env.draftRevision,
+        };
+      }
+
+      try {
+        await this.prisma.$transaction(async (tx) => {
+          await tx.$queryRaw`
+          SELECT 1
+          FROM "Environment"
+          WHERE id = ${env.id}
+          FOR UPDATE
+          `;
+          if (renewal.inFlight !== null) {
+            await renewal.inFlight;
+          }
+
+          if (renewalFailed) {
+            throw new Error('Publish lock was lost before snapshot activation');
+          }
+          const currentEnvironment = await tx.environment.findUnique({
+            where: { id: env.id },
+            select: {
+              draftRevision: true,
+              archivedAt: true,
+            },
+          });
+
+          if (!currentEnvironment || currentEnvironment.archivedAt !== null) {
+            throw new NotFoundException('Environment not found');
+          }
+
+          if (
+            currentEnvironment.draftRevision !== pendingSnapshot.draftRevision
+          ) {
+            throw new ConflictException(
+              'Environment configuration has changed',
+            );
+          }
+          const currentActive = await tx.publishedSnapshot.findFirst({
+            where: {
+              environmentId: env.id,
+              status: 'ACTIVE',
+            },
+            select: {
+              version: true,
+            },
+          });
+
+          if (
+            currentActive &&
+            currentActive.version >= pendingSnapshot.version
+          ) {
+            throw new Error(
+              `Stale publish: cannot activate version ${pendingSnapshot.version}; current ACTIVE is v${currentActive.version}`,
+            );
+          }
+
+          await tx.publishedSnapshot.updateMany({
+            where: {
+              environmentId: env.id,
+              status: 'ACTIVE',
+              NOT: { id: pendingSnapshot.id },
+            },
+            data: {
+              status: 'SUPERSEDED',
+              failureCode: undefined,
+            },
+          });
+
+          await tx.publishedSnapshot.update({
+            where: { id: pendingSnapshot.id },
+            data: {
+              status: 'ACTIVE',
+              activatedAt: new Date(),
+            },
+          });
+
+          const pointerUpdateResult = await this.redisService
+            .getClient()
+            .eval(
+              POINTER_WATERMARK_SCRIPT,
+              2,
+              `active-snapshot:${env.id}`,
+              `active-snapshot-wm:${env.id}`,
+              pendingSnapshot.version,
+              pendingSnapshot.storageKey,
+            );
+
+          if (
+            !Array.isArray(pointerUpdateResult) ||
+            pointerUpdateResult.length !== 2 ||
+            Number(pointerUpdateResult[0]) !== 0
+          ) {
+            throw new Error('Redis pointer synchronization failed');
+          }
+
+          this.logger.info({
+            envId,
+            version: pendingSnapshot.version,
+            pointerUpdateResult,
+          });
+        });
+      } catch (error) {
+        await this.prisma.publishedSnapshot.updateMany({
+          where: {
+            id: pendingSnapshot.id,
+            status: 'PENDING',
+          },
+          data: {
+            status: 'FAILED',
+            failureCode: renewalFailed ? 'LOCK_LOST' : 'ACTIVATION_FAILED',
+          },
+        });
+
+        throw error;
+      }
+      try {
+        await this.r2.putObject(
+          `ACTIVE/${envId}/manifest.json`,
+          Buffer.from(
+            JSON.stringify({
+              storageKey: pendingSnapshot.storageKey,
+            }),
+          ),
+        );
+      } catch {
+        this.logger.error(
+          `Manifest write failed for environment ${envId} after successful PostgreSQL activation and Redis sync`,
         );
       }
 
-      await this.releasePublishLock(envId, OWNER_TOKEN);
-      throw error;
-    }
-    try {
-      await this.r2.putObject(
-        `ACTIVE/${envId}/manifest.json`,
-        Buffer.from(
-          JSON.stringify({
-            storageKey: pendingSnapshot.storageKey,
-          }),
-        ),
-      );
-    } catch {
-      this.logger.error(
-        `Manifest write failed for environment ${envId} after successful PostgreSQL activation and Redis sync`,
-      );
-    }
-    try {
-      return {
+      const result = {
         success: true,
         publishedSnapshot: {
           id: pendingSnapshot.id,
           version: pendingSnapshot.version,
-          status: 'ACTIVE',
+          status: 'ACTIVE' as const,
           storageKey: pendingSnapshot.storageKey,
         },
         draftRevision: env.draftRevision,
       };
+
+      return result;
     } finally {
+      renewalState = 'stopped';
+
+      if (renewalId !== null) {
+        clearInterval(renewalId);
+      }
+
+      const inFlightRenewal = renewal.inFlight;
+
+      if (inFlightRenewal !== null) {
+        await inFlightRenewal;
+      }
+
       await this.releasePublishLock(envId, OWNER_TOKEN);
     }
   }
