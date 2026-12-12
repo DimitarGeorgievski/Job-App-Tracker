@@ -1,6 +1,8 @@
 import {
   Inject,
   Injectable,
+  HttpException,
+  HttpStatus,
   NotFoundException,
   UnauthorizedException,
   ForbiddenException,
@@ -25,6 +27,7 @@ import {
   SdkAuthenticationReason,
 } from './evaluator-auth-event';
 import { AuthEventPublisher } from './auth-event-publisher';
+import { RateLimitService } from 'src/platform/rate-limit/rate-limit.service';
 
 type ResolvedSdkKey = {
   organizationId: string;
@@ -52,6 +55,7 @@ export class EvaluatorService {
     private readonly metricsService: MetricsService,
     @Inject(APP_ENV) private readonly env: AppEnv,
     private readonly authEventPublisher: AuthEventPublisher,
+    private readonly rateLimitService: RateLimitService,
   ) {}
 
   private async getActiveSnapshotKey(envId: string): Promise<string | null> {
@@ -447,6 +451,17 @@ export class EvaluatorService {
       true,
       null,
     );
+
+    const rateLimit = await this.rateLimitService.checkRateLimit(
+      credentials.keyId,
+    );
+
+    if (!rateLimit.allowed) {
+      throw new HttpException(
+        { message: 'Rate limit exceeded', code: 'RATE_LIMIT_EXCEEDED' },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
 
     context['keyVersion'] = resolved.keyVersion;
     return this.evaluate(flagKey, context, envId);

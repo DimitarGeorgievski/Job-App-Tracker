@@ -30,6 +30,8 @@ const baseEnvSchema = z.object({
   CORS_ORIGINS: z.string().optional(),
   SDK_KEY_PEPPER: z.string().min(32),
   JWT_SECRET: z.string().min(32).optional(),
+  EVALUATOR_RATE_LIMIT_PER_MIN: z.number().default(100),
+  EVALUATOR_RATE_LIMIT_WINDOW_S: z.number().default(60),
 });
 const databaseUrlSchema = z
   .url('DATABASE_URL must be a valid URL')

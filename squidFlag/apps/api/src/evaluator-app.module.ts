@@ -13,6 +13,7 @@ import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { AuthEventPublisher } from './evaluator/auth-event-publisher';
 import { MetricsModule } from './platform/metrics/metrics.module';
+import { RateLimitService } from './platform/rate-limit/rate-limit.service';
 
 @Module({})
 export class EvaluatorAppModule {
@@ -32,6 +33,7 @@ export class EvaluatorAppModule {
         EvaluatorService,
         R2Service,
         AuthEventPublisher,
+        RateLimitService,
       ],
     };
   }

@@ -12,6 +12,7 @@ import {
   type EvaluationContext,
 } from '@squidflag/contracts';
 import { EvaluatorService } from 'src/evaluator/evaluator.service';
+import { type RateLimitService } from 'src/platform/rate-limit/rate-limit.service';
 import { type RedisService } from 'src/platform/redis/redis.service';
 import { type R2Service } from 'src/platform/storage/r2/r2.service';
 import { MetricsService } from 'src/platform/metrics/metrics.service';
@@ -96,12 +97,21 @@ describe('EvaluatorService', () => {
       publish: jest.fn(),
     } as unknown as AuthEventPublisher;
 
+    const rateLimitService = {
+      checkRateLimit: jest.fn().mockImplementationOnce(() => ({
+        allowed: true,
+        remaining: 99,
+        resetAt: 0,
+      })),
+    } as unknown as RateLimitService;
+
     service = new EvaluatorService(
       redisService,
       r2Service as unknown as R2Service,
       metricsService,
       mockEnv,
       authEventPublisher,
+      rateLimitService,
     );
   });
 

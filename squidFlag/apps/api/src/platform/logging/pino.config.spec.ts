@@ -12,6 +12,8 @@ const baseEnv: AppEnv = {
   LOG_LEVEL: 'debug',
   REDIS_URL: 'redis://127.0.0.1:6380',
   CORS_ORIGINS: [],
+  EVALUATOR_RATE_LIMIT_PER_MIN: 100,
+  EVALUATOR_RATE_LIMIT_WINDOW_S: 60,
 };
 describe('createPinoConfig', () => {
   it('uses the validated log level and redacts sensitive headers', () => {

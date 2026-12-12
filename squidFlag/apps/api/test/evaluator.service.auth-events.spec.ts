@@ -5,6 +5,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { EvaluatorService } from 'src/evaluator/evaluator.service';
+import { type RateLimitService } from 'src/platform/rate-limit/rate-limit.service';
 import { SdkAuthenticationReason } from 'src/evaluator/evaluator-auth-event';
 import { type RedisService } from 'src/platform/redis/redis.service';
 import { type R2Service } from 'src/platform/storage/r2/r2.service';
@@ -90,12 +91,21 @@ function makeService(
     publish: jest.fn(),
   } as unknown as AuthEventPublisher;
 
+  const rateLimitService = {
+    checkRateLimit: jest.fn().mockImplementationOnce(() => ({
+      allowed: true,
+      remaining: 99,
+      resetAt: 0,
+    })),
+  } as unknown as RateLimitService;
+
   const service = new EvaluatorService(
     redisService,
     {} as R2Service,
     {} as MetricsService,
     mockEnv,
     authEventPublisher,
+    rateLimitService,
   );
 
   const eventSpy = jest.spyOn(

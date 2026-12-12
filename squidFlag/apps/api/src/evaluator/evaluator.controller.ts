@@ -14,6 +14,32 @@ import {
   type EvaluationResult,
 } from '@squidflag/contracts';
 
+const MAX_CONTEXT_KEYS = 20;
+const MAX_CONTEXT_SIZE_BYTES = 5 * 1024;
+
+function validateContext(
+  context: unknown,
+): asserts context is Record<string, unknown> {
+  if (typeof context !== 'object' || context === null) {
+    throw new BadRequestException('Context must be an object');
+  }
+  if (Object.keys(context).length > MAX_CONTEXT_KEYS) {
+    throw new BadRequestException(
+      `Context must not exceed ${MAX_CONTEXT_KEYS} keys`,
+    );
+  }
+  const serialized = JSON.stringify(context);
+  if (serialized.length > MAX_CONTEXT_SIZE_BYTES) {
+    throw new BadRequestException(
+      `Context serialized size must not exceed ${MAX_CONTEXT_SIZE_BYTES} bytes`,
+    );
+  }
+}
+
+function badRequest(code: string, message: string) {
+  throw new BadRequestException({ message, code });
+}
+
 @Controller()
 export class EvaluatorController {
   constructor(private readonly evaluatorService: EvaluatorService) {}
@@ -28,12 +54,19 @@ export class EvaluatorController {
     const parsedBody = evaluationRequestSchema.safeParse(body);
 
     if (!parsedBody.success) {
-      throw new BadRequestException(parsedBody.error.issues);
+      badRequest('INVALID_REQUEST', 'Invalid request body');
     }
 
+    if (!envId || envId.trim() === '') {
+      badRequest('INVALID_REQUEST', 'Environment ID is required');
+    }
+
+    const data = parsedBody.data!;
+    validateContext(data.context);
+
     return this.evaluatorService.evaluateAuthenticated(
-      parsedBody.data.flagKey,
-      parsedBody.data.context,
+      data.flagKey,
+      data.context,
       envId,
       authorization,
     );

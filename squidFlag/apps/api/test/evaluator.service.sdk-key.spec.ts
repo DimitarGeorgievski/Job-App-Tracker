@@ -8,6 +8,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { EvaluatorService } from 'src/evaluator/evaluator.service';
+import { type RateLimitService } from 'src/platform/rate-limit/rate-limit.service';
 import type { AppEnv } from 'src/platform/config/env.schema';
 import type { MetricsService } from 'src/platform/metrics/metrics.service';
 import { type AuthEventPublisher } from 'src/evaluator/auth-event-publisher';
@@ -110,12 +111,21 @@ function makeService(
     publish: jest.fn(),
   } as unknown as AuthEventPublisher;
 
+  const rateLimitService = {
+    checkRateLimit: jest.fn().mockImplementationOnce(() => ({
+      allowed: true,
+      remaining: 99,
+      resetAt: 0,
+    })),
+  } as unknown as RateLimitService;
+
   const service = new EvaluatorService(
     redisService,
     {} as R2Service,
     {} as MetricsService,
     mockEnv,
     authEventPublisher,
+    rateLimitService,
   );
 
   return { service, hget };
