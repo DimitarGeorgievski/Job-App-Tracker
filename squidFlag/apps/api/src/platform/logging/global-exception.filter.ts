@@ -6,6 +6,7 @@ import {
   HttpStatus,
 } from '@nestjs/common';
 import type { FastifyReply, FastifyRequest } from 'fastify';
+import { RateLimitExceededException } from 'src/evaluator/evaluator.service';
 import { PinoLogger } from 'nestjs-pino';
 
 @Catch()
@@ -34,6 +35,17 @@ export class GlobalExceptionFilter implements ExceptionFilter {
           },
           'HTTP server exception',
         );
+      }
+      if (status === 429 && exception instanceof RateLimitExceededException) {
+        const { limit, remaining, resetAt } = exception.rateLimitInfo;
+
+        response.header('X-RateLimit-Limit', String(limit));
+        response.header('X-RateLimit-Remaining', String(remaining));
+        response.header('X-RateLimit-Reset', String(resetAt));
+
+        const retryAfter = Math.max(1, resetAt - Math.floor(Date.now() / 1000));
+
+        response.header('Retry-After', String(retryAfter));
       }
       response.status(status).send(exception.getResponse());
       return;

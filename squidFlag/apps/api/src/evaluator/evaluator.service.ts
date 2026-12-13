@@ -29,6 +29,21 @@ import {
 import { AuthEventPublisher } from './auth-event-publisher';
 import { RateLimitService } from 'src/platform/rate-limit/rate-limit.service';
 
+export interface RateLimitInfo {
+  limit: number;
+  remaining: number;
+  resetAt: number;
+}
+
+export class RateLimitExceededException extends HttpException {
+  constructor(public readonly rateLimitInfo: RateLimitInfo) {
+    super(
+      { message: 'Rate limit exceeded', code: 'RATE_LIMIT_EXCEEDED' },
+      HttpStatus.TOO_MANY_REQUESTS,
+    );
+  }
+}
+
 type ResolvedSdkKey = {
   organizationId: string;
 };
@@ -408,7 +423,10 @@ export class EvaluatorService {
     context: EvaluationContext,
     envId: string,
     authorization: string | undefined,
-  ): Promise<EvaluationResult> {
+  ): Promise<{
+    evaluationResult: EvaluationResult;
+    rateLimitInfo: RateLimitInfo;
+  }> {
     let credentials: { keyId: string; secret: string };
 
     try {
@@ -456,14 +474,35 @@ export class EvaluatorService {
       credentials.keyId,
     );
 
-    if (!rateLimit.allowed) {
-      throw new HttpException(
-        { message: 'Rate limit exceeded', code: 'RATE_LIMIT_EXCEEDED' },
-        HttpStatus.TOO_MANY_REQUESTS,
+    const configuredLimit: unknown = this.env.EVALUATOR_RATE_LIMIT_PER_MIN;
+
+    if (
+      typeof configuredLimit !== 'number' ||
+      !Number.isSafeInteger(configuredLimit) ||
+      configuredLimit < 1
+    ) {
+      throw new ServiceUnavailableException(
+        'Rate limit configuration is invalid',
       );
     }
 
+    const rateLimitInfo: RateLimitInfo = {
+      limit: configuredLimit,
+      remaining: rateLimit.remaining,
+      resetAt: rateLimit.resetAt,
+    };
+
+    if (!rateLimit.allowed) {
+      throw new RateLimitExceededException(rateLimitInfo);
+    }
+
     context['keyVersion'] = resolved.keyVersion;
-    return this.evaluate(flagKey, context, envId);
+
+    const evaluationResult = await this.evaluate(flagKey, context, envId);
+
+    return {
+      evaluationResult,
+      rateLimitInfo,
+    };
   }
 }

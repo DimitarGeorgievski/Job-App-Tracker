@@ -71,7 +71,18 @@ describe('EvaluatorController', () => {
           throw new UnauthorizedException('Missing SDK key ID or secret');
         }
         if (keyId === 'sk_test1234' && secret === 'secret1234') {
-          return evaluatorService.evaluate(flagKey, context, envId);
+          return {
+            evaluationResult: evaluatorService.evaluate(
+              flagKey,
+              context,
+              envId,
+            ),
+            rateLimitInfo: {
+              limit: 100,
+              remaining: 99,
+              resetAt: 1730000000,
+            },
+          };
         }
         throw new UnauthorizedException('Invalid or unauthorized SDK key');
       },
@@ -83,6 +94,7 @@ describe('EvaluatorController', () => {
       APP_ROLE: 'evaluator',
       SDK_KEY_PEPPER: 'test-sdk-key-pepper-that-is-at-least-32-chars',
       REDIS_URL: 'redis://localhost:6379',
+      EVALUATOR_RATE_LIMIT_PER_MIN: 100,
       R2_ENDPOINT: 'https://example.r2.cloudflarestorage.com',
       R2_BUCKET: 'squidflag-test',
       R2_ACCESS_KEY_ID: 'test-access-key',
@@ -119,6 +131,10 @@ describe('EvaluatorController', () => {
       headers: { authorization: 'SdkKey sk_test1234:secret1234' },
     });
     expect(result.statusCode).toBe(200);
+    expect(result.headers['x-ratelimit-limit']).toBe('100');
+    expect(result.headers['x-ratelimit-remaining']).toBe('99');
+    expect(result.headers['x-ratelimit-reset']).toBe('1730000000');
+    expect(result.headers['retry-after']).toBeUndefined();
     expect(result.body).toBeDefined();
     const body = evaluationResultSchema.parse(JSON.parse(result.body));
     expect(body.value).toBe(true);

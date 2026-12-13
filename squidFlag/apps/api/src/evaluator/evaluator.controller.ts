@@ -7,7 +7,9 @@ import {
   HttpStatus,
   BadRequestException,
   Headers,
+  Res,
 } from '@nestjs/common';
+import { FastifyReply } from 'fastify';
 import { EvaluatorService } from './evaluator.service';
 import {
   evaluationRequestSchema,
@@ -50,6 +52,7 @@ export class EvaluatorController {
     @Body() body: unknown,
     @Query('envId') envId: string,
     @Headers('authorization') authorization: string | undefined,
+    @Res({ passthrough: true }) res: FastifyReply,
   ): Promise<EvaluationResult> {
     const parsedBody = evaluationRequestSchema.safeParse(body);
 
@@ -64,11 +67,18 @@ export class EvaluatorController {
     const data = parsedBody.data!;
     validateContext(data.context);
 
-    return this.evaluatorService.evaluateAuthenticated(
-      data.flagKey,
-      data.context,
-      envId,
-      authorization,
-    );
+    const { evaluationResult, rateLimitInfo } =
+      await this.evaluatorService.evaluateAuthenticated(
+        data.flagKey,
+        data.context,
+        envId,
+        authorization,
+      );
+
+    res.header('X-RateLimit-Limit', String(rateLimitInfo.limit));
+    res.header('X-RateLimit-Remaining', String(rateLimitInfo.remaining));
+    res.header('X-RateLimit-Reset', String(rateLimitInfo.resetAt));
+
+    return evaluationResult;
   }
 }

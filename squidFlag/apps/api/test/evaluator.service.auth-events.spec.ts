@@ -24,6 +24,7 @@ const REDIS_KEY = `sdk-key:${SDK_KEY_ID}`;
 
 const mockEnv = {
   SDK_KEY_PEPPER: PEPPER,
+  EVALUATOR_RATE_LIMIT_PER_MIN: 100,
 } as AppEnv;
 
 type KeyFields = {
@@ -95,7 +96,7 @@ function makeService(
     checkRateLimit: jest.fn().mockImplementationOnce(() => ({
       allowed: true,
       remaining: 99,
-      resetAt: 0,
+      resetAt: 1730000000,
     })),
   } as unknown as RateLimitService;
 
@@ -153,7 +154,14 @@ describe('EvaluatorService SDK authentication events', () => {
           ENV_ID,
           `SdkKey ${SDK_KEY_ID}:${VALID_SECRET}`,
         ),
-      ).resolves.toBe(expectedResult);
+      ).resolves.toEqual({
+        evaluationResult: expectedResult,
+        rateLimitInfo: {
+          limit: 100,
+          remaining: 99,
+          resetAt: 1730000000,
+        },
+      });
 
       expect(eventSpy).toHaveBeenCalledTimes(1);
       expect(eventSpy).toHaveBeenCalledWith(

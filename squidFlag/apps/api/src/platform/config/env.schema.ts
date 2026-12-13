@@ -115,7 +115,7 @@ function parseCorsOrigins(value: string | undefined): string[] {
     return url.origin;
   });
 }
-export function parseEnv(env: Record<string, string | undefined>) {
+export function parseEnv(env: Record<string, string | undefined | number>) {
   const normalizedEnv = {
     ...env,
     APP_ROLE: env.APP_ROLE ?? 'all',
